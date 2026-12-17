@@ -14,9 +14,15 @@ use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// Seconds to wait after notice attempt N (1-based) before the next one. After the last attempt the
-/// message is marked `undelivered` if it is still unread.
+/// Seconds to wait after a FAILED hand-off before trying again. After the last failure the message
+/// is marked `undelivered`. A successful hand-off is never repeated on a timer: Claude's inbox socket
+/// and Codex's queue both keep what they accept and start a turn once the chat is free, so a timed
+/// re-send only adds an empty extra turn.
 pub const BACKOFF: [i64; 5] = [5, 30, 120, 600, 600];
+
+/// A new message rides on a wake that is still outstanding (handed off, inbox not called yet) for
+/// this long. After that, new content sends a fresh wake, which also acts as a reminder.
+pub const JOIN_SECS: i64 = 600;
 
 /// Delay after attempt `i` (0-based). AGENT_BRIDGE_FAST_RETRY=1 makes every step 1 s (tests only).
 fn backoff(i: usize) -> i64 {
@@ -68,7 +74,7 @@ pub fn notify(conn: &Connection, msg_id: &str) -> Result<()> {
         )
         .optional()?;
     let Some((pair_id, to_client, to_session, from_client, state)) = row else { bail!("message gone") };
-    if !matches!(state.as_str(), "queued" | "notified") {
+    if state != "queued" {
         bail!("message is {state}");
     }
     let pair = db::get_pair(conn, &pair_id)?.ok_or_else(|| anyhow!("pair gone"))?;
@@ -154,7 +160,7 @@ impl Retrier {
         let t = now();
         let due: Vec<(String, i64)> = {
             let mut st = conn.prepare(
-                "SELECT id, attempts FROM messages WHERE state IN ('queued','notified') AND next_attempt_at<=?1
+                "SELECT id, attempts FROM messages WHERE state='queued' AND next_attempt_at<=?1
                  AND (lease_owner=?2 OR lease_until IS NULL OR lease_until<?1)",
             )?;
             st.query_map(params![t, self.owner], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
@@ -176,6 +182,19 @@ impl Retrier {
                 conn.execute("UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1", params![id])?;
                 continue;
             }
+            // One wake per chat and pair: if the recipient already has a wake outstanding for this
+            // pair, this message joins it. Its `inbox` call returns every pending message at once.
+            let joined = conn.execute(
+                "UPDATE messages SET state='notified', notified_at=?2, next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL
+                 WHERE id=?1 AND state='queued' AND EXISTS (
+                   SELECT 1 FROM messages o WHERE o.pair_id=messages.pair_id AND o.to_client=messages.to_client
+                     AND o.to_session=messages.to_session AND o.id<>messages.id AND o.state='notified'
+                     AND o.body IS NOT NULL AND o.notified_at>?3)",
+                params![id, t, t - JOIN_SECS],
+            )?;
+            if joined > 0 {
+                continue;
+            }
             if attempts as usize >= BACKOFF.len() {
                 conn.execute(
                     "UPDATE messages SET state='undelivered', next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state IN ('queued','notified')",
@@ -188,10 +207,11 @@ impl Retrier {
             let next = t + backoff(attempts as usize);
             match result {
                 Ok(()) => {
+                    // Handed off: the app now holds the wake. No timed re-send.
                     conn.execute(
-                        "UPDATE messages SET state=CASE WHEN state='queued' THEN 'notified' ELSE state END, attempts=attempts+1,
-                         notified_at=COALESCE(notified_at,?2), next_attempt_at=?3, lease_until=?4 WHERE id=?1",
-                        params![id, t, next, next + 60],
+                        "UPDATE messages SET state='notified', attempts=attempts+1, notified_at=?2,
+                         next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state='queued'",
+                        params![id, t],
                     )?;
                 }
                 Err(e) => {

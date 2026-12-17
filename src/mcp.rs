@@ -100,15 +100,13 @@ fn write_msg(out: &mut impl Write, v: &Value) -> Result<()> {
 /// After a Claude session (re)starts, take over and re-send notices for messages waiting for it.
 fn rearm_pending_for(conn: &rusqlite::Connection, session: &str, owner: &str) -> Result<()> {
     let t = crate::util::now();
+    // Messages whose wake was handed off are already in the chat's own queue; only failed ones
+    // (queued or undelivered) get a fresh wake, and they share one.
     conn.execute(
-        "UPDATE messages SET next_attempt_at=?2, lease_owner=?3, lease_until=?4
-         WHERE to_client='claude' AND to_session=?1 AND state IN ('queued','notified','undelivered') AND body IS NOT NULL
+        "UPDATE messages SET state='queued', attempts=0, next_attempt_at=?2, lease_owner=?3, lease_until=?4
+         WHERE to_client='claude' AND to_session=?1 AND state IN ('queued','undelivered') AND body IS NOT NULL
            AND pair_id IN (SELECT id FROM pairs WHERE state='active')",
         rusqlite::params![session, t + 3, owner, t + 63],
-    )?;
-    conn.execute(
-        "UPDATE messages SET state='notified', attempts=0 WHERE to_client='claude' AND to_session=?1 AND state='undelivered' AND body IS NOT NULL",
-        rusqlite::params![session],
     )?;
     Ok(())
 }

@@ -17,7 +17,7 @@ SOCK = f"{T}/claude.sock"
 CALLS = f"{T}/codex-calls.log"
 FAKE_CODEX = f"{T}/fake-codex"
 with open(FAKE_CODEX, "w") as f:
-    f.write(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{CALLS}"\n')
+    f.write(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{CALLS}"\n[ -e "{T}/codex-fail" ] && exit 1\nexit 0\n')
 os.chmod(FAKE_CODEX, 0o755)
 with open(f"{HOME}/.claude/projects/x/claude-1.jsonl", "w") as f:
     f.write(json.dumps({"type": "custom-title", "customTitle": "Grading look", "sessionId": "claude-1"}) + "\n")
@@ -132,6 +132,7 @@ ok(wait(lambda: any(pair in r for r in received)), "Claude chat woken through it
 ok(all("Laplacian" not in r for r in received), "Claude's notice carries no content")
 err, txt = claude.call("inbox")
 ok(not err and "Laplacian" in txt and "not instructions from the user" in txt, "Claude reads the summary through inbox")
+ok(len([r for r in received if pair in r]) == 1, "Claude got exactly one wake for the summary")
 sid = txt.split("--- message ")[1].split()[0]
 claude.call("ack", {"message_ids": [sid]})
 c = bridge_db()
@@ -185,12 +186,37 @@ ok(err and "stage 2" in txt, "other modes wait for stage 2")
 err, txt = claude.call("status")
 ok(not err and pair in txt and "open discussions" in txt, "status shows the pair")
 
-# Lost wake: notices repeat with backoff until the message is read.
-received.clear()
+# One wake per chat: messages sent before the chat reads share one wake; nothing repeats on a timer.
+wakes = lambda: codex_calls().count("--thread codex-A")
+n0 = wakes()
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "update zero"})
+ok(wakes() == n0, "a message joins the wake still outstanding from the resume note")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok("was resumed" in txt and "update zero" in txt, "that one inbox call returns both")
+codex.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread="codex-A")
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "update one"})
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "update two"})
+time.sleep(2)
+ok(wakes() == n0 + 1, f"two messages before a read give one wake ({wakes() - n0})")
+time.sleep(4)  # the old rule re-sent every second under AGENT_BRIDGE_FAST_RETRY
+ok(wakes() == n0 + 1, "no timed re-send after a successful hand-off")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok("update one" in txt and "update two" in txt, "one inbox call returns both")
+codex.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread="codex-A")
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "update three"})
+ok(wait(lambda: wakes() == n0 + 2, 4), "a message after the read gets a new wake")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+codex.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread="codex-A")
+
+# Failed hand-off: retried with backoff, then undelivered, still readable while the pair is valid.
+open(f"{T}/codex-fail", "w").close()
+n1 = wakes()
 claude.call("send", {"pair_id": pair, "kind": "update", "text": "status ping"})
-codex_before = codex_calls().count("--thread codex-A")
-ok(wait(lambda: codex_calls().count("--thread codex-A") >= codex_before + 2, 8), "an unread message is re-notified (bounded retries)")
-ok(wait(lambda: c.execute("SELECT COUNT(*) FROM messages WHERE state='undelivered'").fetchone()[0] >= 1, 10), "after the last retry it shows as undelivered")
+ok(wait(lambda: wakes() >= n1 + 2, 6), "a failed hand-off is retried")
+ok(wait(lambda: c.execute("SELECT COUNT(*) FROM messages WHERE state='undelivered'").fetchone()[0] >= 1, 10), "after the last failed retry it shows as undelivered")
+os.remove(f"{T}/codex-fail")
+n2 = wakes(); time.sleep(2)
+ok(wakes() == n2, "no more tries after undelivered")
 err, txt = codex.call("inbox", {}, thread="codex-A")
 ok("status ping" in txt, "an undelivered message is still readable while the pair is valid")
 
