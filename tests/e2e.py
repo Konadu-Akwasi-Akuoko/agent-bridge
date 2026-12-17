@@ -38,7 +38,10 @@ received, sock_on = [], {"v": True}
 srv = socket.socket(socket.AF_UNIX); srv.bind(SOCK); srv.listen(16)
 def serve():
     while True:
-        c, _ = srv.accept()
+        try:
+            c, _ = srv.accept()
+        except OSError:  # the socket was closed at the end of the run
+            return
         data = b""
         while True:
             b = c.recv(65536)
