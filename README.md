@@ -58,7 +58,7 @@ Pairs end by themselves **6 hours** after pairing, sleep included, unless you ex
 agent-bridge stop
 ```
 
-To stop only one pair, run `agent-bridge stop <pair-id>`. Run `agent-bridge stop --clear` to allow new pairs again; stopped pairs stay ended. `agent-bridge status` and `agent-bridge doctor` show the state and check the setup.
+To stop only one pair, run `agent-bridge stop <pair-id>` (ids look like `p-1a2b3c4d`; anything else is refused and changes nothing). Run `agent-bridge stop --clear` to allow new pairs again; stopped pairs stay ended. `agent-bridge status` and `agent-bridge doctor` show the state and check the setup.
 
 Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete its data.
 
@@ -75,7 +75,7 @@ Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete it
 - **One wake per chat:** messages sent before the other chat calls `inbox` share one wake, and that `inbox` call returns all of them. A message that arrives after the read gets a new wake. If a wake has gone unread for 10 minutes, new content sends a fresh one.
 - **Retries only on failure:** Claude's inbox socket and Codex's queue keep what they accept, so a wake that was handed off is never re-sent on a timer (that only made empty extra turns). A failed hand-off, such as a closed chat, is retried after 5 s, 30 s, 2 min, 10 min and 10 min, then shows as **undelivered**. It can still be read while the pair is valid. Retries stop when the pair is paused, stopped or expired.
 - **Stops:**
-  - `stop` writes a flag file, synced to disk, that every bridge process checks before delivering or releasing anything. That works even if the database is locked. It then marks the pairs revoked in the database and deletes their queued content.
+  - `stop` writes a flag file, synced to disk, that every bridge process checks before delivering or releasing anything. That works even if the database is locked. It then marks the pairs revoked in the database and deletes their queued content, and says whether that part was confirmed.
   - If no bridge process is running, the deletion happens at the next start.
 - **Privacy:**
   - The event log holds no message text.

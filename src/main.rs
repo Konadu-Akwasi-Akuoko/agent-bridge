@@ -10,7 +10,7 @@ mod util;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Parser)]
@@ -87,17 +87,55 @@ fn side_session(p: &db::Pair, client: &str) -> String {
     if p.a_client == client { p.a_session.clone() } else { p.b_session.clone() }
 }
 
-fn write_flag(path: &PathBuf) -> Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(util::now().to_string().as_bytes())?;
-    f.sync_all()?;
-    std::fs::File::open(path.parent().unwrap())?.sync_all()?;
-    Ok(())
+/// Write a stop flag. Creates it exclusively, never follows a symlink, and treats an existing
+/// regular flag as already written (stopping twice is fine).
+fn write_flag(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = path.parent().unwrap();
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if !m.is_dir() => bail!("{} is not a plain folder; refusing to write there", dir.display()),
+        Ok(_) => {}
+        Err(_) => std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?,
+    }
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc_o_nofollow())
+        .open(path);
+    match opened {
+        Ok(mut f) => {
+            f.write_all(util::now().to_string().as_bytes())?;
+            f.sync_all()?;
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let m = std::fs::symlink_metadata(path)?;
+            if !m.file_type().is_file() {
+                bail!("{} exists and is not a regular file; refusing to use it", path.display());
+            }
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// O_NOFOLLOW on macOS (0x100); std has no portable constant and the bridge adds no libc crate.
+fn libc_o_nofollow() -> i32 {
+    0x0100
 }
 
 fn stop(pair: Option<String>, clear: bool) -> Result<()> {
     let dir = db::stop_dir();
+    if let Some(p) = pair.as_deref()
+        && !db::valid_pair_id(p)
+    {
+        bail!("{p:?} is not a pair id (they look like p-1a2b3c4d; `agent-bridge status` lists them). Nothing was changed. Run `agent-bridge stop` with no id to stop every pair.");
+    }
+    if clear && pair.is_some() {
+        bail!("--clear lifts only the stop-everything flag; a stopped pair stays ended");
+    }
     if clear {
         // Make every stopped pair durably revoked before lifting the flag.
         let conn = db::open()?;
@@ -111,17 +149,33 @@ fn stop(pair: Option<String>, clear: bool) -> Result<()> {
     }
     let flag = dir.join(pair.as_deref().unwrap_or("ALL"));
     // 1. The flag file blocks every delivery and release at once, even if the database is locked.
-    write_flag(&flag).context("writing the stop flag")?;
+    let fresh = write_flag(&flag).context("writing the stop flag")?;
     let what = pair.as_deref().map(|p| format!("pair {p}")).unwrap_or_else(|| "every pair".into());
-    println!("Stopped {what}: delivery is blocked now (flag {}).", flag.display());
+    println!(
+        "Stop flag {} for {what}: no bridge process delivers or releases anything for it from now on.",
+        if fresh { "written" } else { "already in place" }
+    );
     // 2. Record it in the database and purge queued content, if the database answers in time.
     match db::open().and_then(|c| db::sweep(&c).map(|_| c)) {
         Ok(conn) => {
-            let n: i64 = conn.query_row("SELECT COUNT(*) FROM pairs WHERE state IN ('active','paused')", [], |r| r.get(0))?;
-            println!("Recorded in the database and queued content deleted. Live pairs left: {n}.");
+            if let Some(p) = pair.as_deref() {
+                let state: Option<String> = conn.query_row("SELECT state FROM pairs WHERE id=?1", [p], |r| r.get(0)).ok();
+                match state.as_deref() {
+                    Some(s) => println!("Confirmed: pair {p} is {s} in the database; its queued content is deleted."),
+                    None => {
+                        if fresh {
+                            std::fs::remove_file(&flag)?;
+                        }
+                        bail!("no pair {p} is known, so nothing was stopped (flag removed). `agent-bridge status` lists the pairs.");
+                    }
+                }
+            } else {
+                let n: i64 = conn.query_row("SELECT COUNT(*) FROM pairs WHERE state IN ('active','paused')", [], |r| r.get(0))?;
+                println!("Confirmed in the database: every pair is revoked and queued content deleted. Live pairs left: {n}.");
+            }
         }
         Err(e) => println!(
-            "The database didn't answer ({e:#}); delivery stays blocked by the flag, and queued content is deleted by the next bridge process that runs."
+            "Not confirmed: the database didn't answer ({e:#}). Delivery stays blocked by the flag; the revocation is recorded and queued content deleted by the next bridge process that runs."
         ),
     }
     println!("Already-read messages and changes made earlier can't be recalled.");

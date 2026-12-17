@@ -71,11 +71,17 @@ pub fn event(conn: &Connection, pair: Option<&str>, kind: &str, detail: &str) {
     );
 }
 
+/// A pair id as the bridge makes it: `p-` and eight lowercase hex digits.
+pub fn valid_pair_id(id: &str) -> bool {
+    id.len() == 10 && id.starts_with("p-") && id[2..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Emergency-stop flags live as files next to the database, so a stop works even when the
 /// database is locked by a suspended writer. `ALL` stops every pair; `<pair-id>` stops one.
 pub fn stop_flag(pair: &str) -> bool {
     let d = stop_dir();
-    d.join("ALL").exists() || d.join(pair).exists()
+    // Only a well-formed id is ever joined to the stop folder.
+    d.join("ALL").exists() || (valid_pair_id(pair) && d.join(pair).exists())
 }
 
 pub fn stop_all_active() -> bool {

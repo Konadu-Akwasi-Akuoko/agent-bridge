@@ -241,10 +241,36 @@ ok(c.execute("SELECT COUNT(*) FROM messages WHERE pair_id=? AND body IS NOT NULL
 err, txt = codex.call("resume", {"pair_id": pair2}, thread="codex-C")
 ok(err, "an expired pair can't be resumed")
 
-# Emergency stop from Terminal.
+# Stop command: only a real pair id ever touches the stop folder.
+victim = f"{T}/victim.txt"
+open(victim, "w").write("keep me")
+os.symlink(victim, f"{T}/link-to-victim")
+for bad in ["../../victim.txt", victim, f"{T}/link-to-victim", "../stop/ALL", "ALL", "p-zzzzzzzz", "p-1234", "P-0000000A"]:
+    r = subprocess.run([BIN, "stop", bad], env=ENV, capture_output=True, text=True)
+    ok(r.returncode != 0 and open(victim).read() == "keep me", f"stop refuses {bad!r} and touches no file")
+flags = lambda: sorted(os.listdir(f"{DATA}/stop")) if os.path.isdir(f"{DATA}/stop") else []
+ok(flags() == [], "invalid ids wrote no flag")
+r = subprocess.run([BIN, "stop", "p-00000000"], env=ENV, capture_output=True, text=True)
+ok(r.returncode != 0 and "nothing was stopped" in r.stderr and flags() == [], "an unknown, well-formed id stops nothing and says so")
+r = subprocess.run([BIN, "stop", pair2], env=ENV, capture_output=True, text=True)
+ok(r.returncode == 0 and "written" in r.stdout and f"Confirmed: pair {pair2}" in r.stdout, "stopping a pair confirms it in the database")
+r = subprocess.run([BIN, "stop", pair2], env=ENV, capture_output=True, text=True)
+ok(r.returncode == 0 and "already in place" in r.stdout, "stopping it again is fine")
+r = subprocess.run([BIN, "stop", "--clear", pair2], env=ENV, capture_output=True, text=True)
+ok(r.returncode != 0, "--clear takes no pair id")
+
+# Emergency stop from Terminal, while another process holds the database locked.
 codex.call("send", {"pair_id": pair, "kind": "update", "text": "queued before stop"}, thread="codex-A")
+lock = sqlite3.connect(f"{DATA}/bridge.sqlite", timeout=1)
+lock.execute("BEGIN EXCLUSIVE")
+t0 = time.time()
+proc = subprocess.Popen([BIN, "stop"], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+ok(wait(lambda: "ALL" in flags(), 1), f"the flag is written at once despite the lock ({time.time() - t0:.2f} s)")
+out, _ = proc.communicate(timeout=20)
+ok("Not confirmed" in out, "with the database locked, stop says the revocation is not confirmed yet")
+lock.rollback(); lock.close()
 out = subprocess.run([BIN, "stop"], env=ENV, capture_output=True, text=True).stdout
-ok("blocked now" in out and "Recorded" in out, "agent-bridge stop confirms after it is durable")
+ok("already in place" in out and "Confirmed in the database" in out, "run again after the lock, stop confirms it")
 err, txt = claude.call("inbox")
 ok("queued before stop" not in txt, "stopped pair releases nothing")
 err, txt = claude.call("send", {"pair_id": pair, "kind": "update", "text": "after stop"})
