@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] — 2026-12-17
+
+### Added
+- doctor: PASS, FAIL or NOT OBSERVED for each check, and `--live` to require both apps seen in the last 24 hours
+- install, uninstall and purge that touch only the bridge's own registrations and files
+- Prebuilt universal macOS binary with a SHA-256 checksum on each release
+- Measurements of processes, idle CPU, memory and delivery time
+
+### Fixed
+- Claim and purge only the bridge's own data folder and database
+- Lock the data folder so purge never runs beside a bridge process
+- Read a database's WAL before trusting its identity
+- Check registrations through the same commands that write them
+- Make uninstall fail when a step could not be done
+- Build releases read-only and publish them in a separate checked job
+
 ## [0.4.0] — 2026-12-17
 
 ### Added
