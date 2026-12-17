@@ -14,11 +14,15 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the mixed-version check builds v0.3.0 from its tag
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Unit tests
         run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
+      - name: Build v0.3.0 for the mixed-version check
+        run: echo "AGENT_BRIDGE_OLD_BIN=$(tests/old-bin.sh v0.3.0)" >> "$GITHUB_ENV"
       - name: End-to-end test (fake Claude inbox and fake Codex)
         run: python3 tests/e2e.py target/release/agent-bridge

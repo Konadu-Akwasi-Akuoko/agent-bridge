@@ -4,14 +4,16 @@
 Drives the real binary over MCP stdio, once as a Claude session and once as the Codex app server.
 Nothing touches the real apps: HOME, CODEX_HOME, AGENT_BRIDGE_HOME and the codex binary are fakes.
 Usage: python3 tests/e2e.py [path/to/agent-bridge]
+Mixed-version checks run when AGENT_BRIDGE_OLD_BIN names a v0.3.0 binary (tests/old-bin.sh builds one).
 """
 import json, os, socket, sqlite3, subprocess, sys, tempfile, threading, time
 
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/debug/agent-bridge")
+OLD_BIN = os.environ.get("AGENT_BRIDGE_OLD_BIN")
 T = tempfile.mkdtemp(prefix="agent-bridge-e2e-")
 HOME, CODEX, DATA = f"{T}/home", f"{T}/codex", f"{T}/data"
 P1, P2 = f"{T}/work/grading", f"{T}/work/other"
-for d in (HOME, CODEX, DATA, f"{P1}/.git", f"{P2}/.git", f"{HOME}/.claude/projects/x"):
+for d in (HOME, CODEX, DATA, f"{P1}/.git", f"{P2}/.git", f"{HOME}/.claude/projects/x", f"{HOME}/.claude/sessions"):
     os.makedirs(d, exist_ok=True)
 SOCK = f"{T}/claude.sock"
 CALLS = f"{T}/codex-calls.log"
@@ -22,6 +24,12 @@ os.chmod(FAKE_CODEX, 0o755)
 with open(f"{HOME}/.claude/projects/x/claude-1.jsonl", "w") as f:
     f.write(json.dumps({"type": "custom-title", "customTitle": "Grading look", "sessionId": "claude-1"}) + "\n")
 
+# Claude's own per-process record. The fake Claude MCP processes are children of this script, so this
+# script's pid plays the Claude process. Rewriting sessionId plays /clear and /resume.
+def claude_record(session):
+    with open(f"{HOME}/.claude/sessions/{os.getpid()}.json", "w") as f:
+        json.dump({"pid": os.getpid(), "sessionId": session, "messagingSocketPath": SOCK}, f)
+
 db = sqlite3.connect(f"{CODEX}/state_5.sqlite")
 db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, name TEXT, source TEXT, archived INTEGER, updated_at INTEGER)")
 now = int(time.time())
@@ -29,6 +37,7 @@ db.executemany("INSERT INTO threads VALUES (?,?,?,?,?,?,?)", [
     ("codex-A", P1, "grading review", "Grading review", "vscode", 0, now),
     ("codex-B", P2, "other work", None, "vscode", 0, now),
     ("codex-C", P1, "third chat", None, "vscode", 0, now),
+    ("codex-D", P1, "old bridge chat", None, "vscode", 0, now),
     ("codex-sub", P1, "Guardian review", None, '{"subagent":{"other":"guardian"}}', 0, now),
 ])
 db.commit(); db.close()
@@ -58,8 +67,8 @@ for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET"):
     ENV.pop(k, None)
 
 class Mcp:
-    def __init__(self, client, cwd, extra=None):
-        self.p = subprocess.Popen([BIN, "mcp", "--client", client], cwd=cwd, env=dict(ENV, **(extra or {})),
+    def __init__(self, client, cwd, extra=None, bin=None):
+        self.p = subprocess.Popen([bin or BIN, "mcp", "--client", client], cwd=cwd, env=dict(ENV, **(extra or {})),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.n = 0
         r = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}})
@@ -103,6 +112,16 @@ def ids_with(txt, needle):
 def bridge_db():
     return sqlite3.connect(f"{DATA}/bridge.sqlite")
 
+def msg_ids(txt):
+    return [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]
+
+def drain(m, thread=None):
+    """Read and acknowledge everything waiting for a chat."""
+    err, txt = m.call("inbox", {}, thread=thread)
+    m.call("ack", {"message_ids": msg_ids(txt)}, thread=thread)
+    return txt
+
+claude_record("claude-1")
 claude = Mcp("claude", P1, {"CLAUDE_CODE_SESSION_ID": "claude-1", "CLAUDE_CODE_MESSAGING_SOCKET": SOCK})
 codex = Mcp("codex", T)
 
@@ -130,12 +149,16 @@ ok(err and "another project" in txt, "pairing across projects refused without th
 err, txt = claude.call("pair", {"session": "codex-A"})
 pair = txt.split()[1] if not err else ""
 ok(not err and pair.startswith("p-"), f"Claude pairs with Codex chat ({pair})")
+ok("Mode collaborative" in txt and "you both edit" in txt, "with no mode asked for, the pair starts collaborative")
 ok(wait(lambda: "--thread codex-A" in codex_calls()), "Codex chat woken through codex queue")
 ok("Paired with" not in codex_calls() and "inbox" in codex_calls(), "the notice carries no content")
 err, txt = codex.call("inbox", {}, thread="codex-A")
 ok(not err and "Paired with Claude chat" in txt and "pairing summary" in txt, "Codex reads the pairing announcement")
+ok("mode collaborative" in txt and f"=== pair {pair} · collaborative · rev 1" in txt, "Codex sees collaborative from the first message, under the pair's line")
 mid = txt.split("--- message ")[1].split()[0]
 codex.call("ack", {"message_ids": [mid]}, thread="codex-A")
+err, txt = claude.call("whoami")
+ok("confirmed by Claude's own session record" in txt and "collaborative" in txt, "whoami confirms the session and shows the pair's mode")
 
 # Summary Codex -> Claude: opaque wake, content only through inbox, deleted on ack.
 SECRET_TEXT = "Shadow detail measured with a Laplacian std on the shirt, see /x/report.md:12"
@@ -160,6 +183,9 @@ for tool, args in [("inbox", {"pair_id": pair}), ("status", {"pair_id": pair}), 
     ok(blocked, f"third chat blocked: {tool}")
 
 # Discussion mode and triggers.
+err, txt = claude.call("set_mode", {"pair_id": pair, "mode": "discussion", "user_words": "let's just discuss"})
+ok(not err and "now discussion (revision 2)" in txt, "the user switches the pair to discussion")
+drain(codex, "codex-A")
 err, txt = claude.call("send", {"pair_id": pair, "kind": "request", "trigger": "review_request", "text": "Please change grade.py", "asks_for_changes": True})
 ok(err and "discussion mode" in txt, "discussion mode refuses change requests")
 err, txt = claude.call("send", {"pair_id": pair, "kind": "request", "text": "hi"})
@@ -213,16 +239,16 @@ err, txt = codex.call("pause", {"pair_id": pair}, thread="codex-A")
 ok(not err, "Codex pauses the pair")
 err, txt = claude.call("send", {"pair_id": pair, "kind": "update", "text": "x"})
 ok(err and "paused" in txt, "nothing is sent while paused")
+nr = codex_calls().count("--thread codex-A")
 err, txt = claude.call("resume", {"pair_id": pair})
 ok(not err and "resumed" in txt, "Claude resumes the pair")
+ok(wait(lambda: codex_calls().count("--thread codex-A") == nr + 1, 4), "the resume note wakes Codex once")
 err, txt = codex.call("extend", {"pair_id": pair, "hours": 2}, thread="codex-A")
 ok(err and "user_words" in txt, "extend needs the user's words")
 before = c.execute("SELECT deadline FROM pairs WHERE id=?", (pair,)).fetchone()[0]
 err, txt = codex.call("extend", {"pair_id": pair, "hours": 2, "user_words": "extend it by two hours"}, thread="codex-A")
 after = c.execute("SELECT deadline FROM pairs WHERE id=?", (pair,)).fetchone()[0]
 ok(not err and after - before == 7200, "extend moves the deadline by exactly 2 h")
-err, txt = claude.call("set_mode", {"pair_id": pair, "mode": "lead_reviewer", "user_words": "make Codex review"})
-ok(err and "stage 2" in txt, "other modes wait for stage 2")
 err, txt = claude.call("status")
 ok(not err and pair in txt and "open discussions" in txt, "status shows the pair")
 
@@ -301,12 +327,256 @@ ok(wakes() == n2, "no more tries after undelivered")
 err, txt = codex.call("inbox", {}, thread="codex-A")
 ok("status ping" in txt, "an undelivered message is still readable while the pair is valid")
 
-# Pairing code, single use.
+
+# ---------------- Stage 2: modes, revisions, labels, file lists ----------------
+codex.call("ack", {"message_ids": msg_ids(txt)}, thread="codex-A")
+drain(codex, "codex-A"); drain(claude)
+c.commit()
+deadline0, rev0 = c.execute("SELECT deadline, rev FROM pairs WHERE id=?", (pair,)).fetchone()
+claude_wakes = lambda: len([r for r in received if pair in r])
+
+# Switching from either chat keeps the pair, its deadline and its messages; one wake per real change.
+n = wakes()
+err, txt = claude.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "let's both work on this again"})
+ok(not err and f"now collaborative (revision {rev0 + 1})" in txt, "Claude switches to collaborative")
+ok(wait(lambda: wakes() == n + 1, 4), "the change wakes Codex once")
+err, txt = claude.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "both work"})
+time.sleep(1.5)
+ok(not err and "already in collaborative" in txt and wakes() == n + 1, "re-applying the same mode changes nothing and wakes no one")
+txt = drain(codex, "codex-A")
+ok("changed pair" in txt and "collaborative" in txt and "you both edit" in txt, "Codex is told the new mode and its role")
+w = claude_wakes()
+err, txt = codex.call("set_mode", {"pair_id": pair, "lead": "claude", "user_words": "Claude leads, Codex reviews"}, thread="codex-A")
+ok(not err and "Claude leads: you review" in txt, "Codex makes Claude the lead")
+ok(wait(lambda: claude_wakes() == w + 1, 4), "the change wakes Claude once")
+txt = drain(claude)
+ok(f"· lead_reviewer · rev {rev0 + 2}" in txt and "you lead: you edit, Codex reviews" in txt, "Claude's inbox shows it leads")
+err, txt = claude.call("set_mode", {"pair_id": pair, "mode": "lead_reviewer", "lead": "swap", "user_words": "swap roles"})
+ok(not err and "Codex leads: you review" in txt, "swap roles makes Codex the lead")
+txt = drain(codex, "codex-A")
+ok("you lead: you edit, Claude reviews" in txt, "Codex's inbox shows it leads now")
+err, txt = codex.call("set_mode", {"pair_id": pair, "mode": "lead_reviewer", "user_words": "review mode"}, thread="codex-A")
+ok(err and "needs a lead" in txt, "lead_reviewer without a lead is refused")
+err, txt = codex.call("set_mode", {"pair_id": pair, "mode": "collaborative"}, thread="codex-A")
+ok(err and "user_words" in txt, "a mode change needs the user's words")
+err, txt = codex.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "let's both work on this again"}, thread="codex-A")
+drain(claude)
+d1, rev1 = c.execute("SELECT deadline, rev FROM pairs WHERE id=?", (pair,)).fetchone()
+ok(d1 == deadline0 and rev1 == rev0 + 4, f"same pair and deadline through four changes (rev {rev0} -> {rev1})")
+
+# Stale change requests are withdrawn on a real change; findings stay; switching back revives nothing.
+codex.p.terminate()  # the recipient's process is closed while the request waits
+err, txt = claude.call("send", {"pair_id": pair, "kind": "request", "trigger": "review_request", "text": "Please edit stale-one.rs", "asks_for_changes": True})
+ok(not err and "change request at revision" in txt, "collaborative mode takes a change request")
+claude.call("send", {"pair_id": pair, "kind": "request", "trigger": "finding", "text": "finding that must survive"})
+err, txt = claude.call("set_mode", {"pair_id": pair, "mode": "discussion", "user_words": "let's just discuss"})
+ok(not err and "1 earlier change request(s) were withdrawn" in txt, "switching to discussion withdraws the waiting request")
+codex = Mcp("codex", T)
+txt = drain(codex, "codex-A")
+ok("stale-one" not in txt and "finding that must survive" in txt and "withdrawn" in txt, "after reconnecting, Codex gets the finding and the notice, not the request")
+claude.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "both work again"})
+drain(codex, "codex-A")
+err, txt = claude.call("send", {"pair_id": pair, "kind": "request", "trigger": "review_request", "text": "Please edit stale-two.rs", "asks_for_changes": True})
+err, txt = codex.call("inbox", {}, thread="codex-A")
+r2 = (ids_with(txt, "stale-two") or [""])[0]
+ok(r2 and "asks for changes" in txt, "Codex reads a change request without acking it")
+claude.call("set_mode", {"pair_id": pair, "lead": "claude", "user_words": "Claude leads"})
+err, txt = codex.call("read", {"message_id": r2, "offset": 0}, thread="codex-A")
+ok(err, "a read-but-unacknowledged request is withdrawn too")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok(r2 not in txt, "and is no longer listed for recovery")
+codex.call("ack", {"message_ids": msg_ids(txt)}, thread="codex-A")
+err, txt = claude.call("send", {"pair_id": pair, "kind": "request", "trigger": "review_request", "text": "Please edit stale-three.rs", "asks_for_changes": True})
+r3 = txt.split()[1]
+claude.call("set_mode", {"pair_id": pair, "lead": "swap", "user_words": "swap roles"})
+claude.call("set_mode", {"pair_id": pair, "lead": "claude", "user_words": "swap back"})
+txt = drain(codex, "codex-A")
+row = c.execute("SELECT state, body FROM messages WHERE id=?", (r3,)).fetchone()
+ok("stale-three" not in txt and row == ("superseded", None), "a lead swap withdraws it, and swapping back doesn't revive it")
+ok(c.execute("SELECT COUNT(*) FROM events WHERE detail LIKE '%stale-%'").fetchone()[0] == 0, "withdrawn text never reaches the event log")
+
+# Pause and resume still win in an editing mode.
+codex.call("pause", {"pair_id": pair}, thread="codex-A")
+err, txt = claude.call("send", {"pair_id": pair, "kind": "update", "text": "while paused"})
+ok(err and "paused" in txt, "lead_reviewer: nothing is sent while paused")
+claude.call("resume", {"pair_id": pair})
+drain(codex, "codex-A")
+
+# File lists: advisory, normalized, atomic, stale after 30 minutes, cleared on a mode change.
+claude.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "both work again"})
+drain(codex, "codex-A")
+os.makedirs(f"{P1}/src", exist_ok=True); open(f"{P1}/src/a.rs", "w").close()
+err, txt = claude.call("set_progress", {"pair_id": pair, "text": "editing a.rs", "files": [f"{P1}/src/a.rs"]})
+ok(not err and "You took 1 file(s)" in txt and "Overlap" not in txt, "Claude takes a file")
+err, txt = codex.call("send", {"pair_id": pair, "kind": "update", "text": "taking b.rs too", "files": [f"{P1}/src/../src/a.rs", f"{P1}/src/b.rs"]}, thread="codex-A")
+ok(not err and "Overlap: Claude took 1" in txt and "a.rs" in txt, "an overlapping claim is warned (paths normalized), and still sent")
+err, txt = claude.call("status", {"pair_id": pair})
+ok("you took 1 file(s)" in txt and "Codex took 2 file(s)" in txt, "status shows both lists")
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "no files argument"})
+err, txt = codex.call("progress", {"pair_id": pair}, thread="codex-A")
+ok("Claude took 1 file(s)" in txt, "omitting files keeps the list")
+err, txt = codex.call("set_progress", {"pair_id": pair, "text": "done", "files": []}, thread="codex-A")
+ok("released" in txt, "an empty list releases the files")
+claude.call("set_progress", {"pair_id": pair, "text": "moved on", "files": [f"{P1}/src/c.rs"]})
+err, txt = codex.call("progress", {"pair_id": pair}, thread="codex-A")
+ok("c.rs" in txt and "a.rs" not in txt, "a new list replaces the old one")
+side_claude = "a" if c.execute("SELECT a_client FROM pairs WHERE id=?", (pair,)).fetchone()[0] == "claude" else "b"
+c.execute(f"UPDATE pairs SET {side_claude}_files_at={side_claude}_files_at-1900 WHERE id=?", (pair,)); c.commit()
+err, txt = codex.call("set_progress", {"pair_id": pair, "text": "c.rs now", "files": [f"{P1}/src/c.rs"]}, thread="codex-A")
+ok("Overlap" not in txt, "a list older than 30 minutes no longer warns")
+err, txt = claude.call("status", {"pair_id": pair})
+ok("(stale)" in txt, "and status marks it stale")
+err, txt = codex.call("set_progress", {"pair_id": pair, "text": "x", "files": ["relative/path.rs"]}, thread="codex-A")
+ok(err and "absolute" in txt, "relative paths are refused")
+results = {}
+def claim(name, m, thread):
+    results[name] = m.call("set_progress", {"pair_id": pair, "text": "racing", "files": [f"{P1}/src/race.rs"]}, thread=thread)[1]
+ths = [threading.Thread(target=claim, args=("claude", claude, None)), threading.Thread(target=claim, args=("codex", codex, "codex-A"))]
+[t.start() for t in ths]; [t.join() for t in ths]
+ok(sum("Overlap" in r for r in results.values()) >= 1, "of two claims made at once, at least the second is warned")
+claude.call("set_mode", {"pair_id": pair, "lead": "codex", "user_words": "Codex leads"})
+err, txt = claude.call("status", {"pair_id": pair})
+ok("you took no files" in txt and "Codex took no files" in txt, "a mode change releases both lists")
+ok(c.execute("SELECT COUNT(*) FROM events WHERE detail LIKE '%race.rs%' OR detail LIKE '%src/a.rs%'").fetchone()[0] == 0, "paths never reach the event log")
+drain(codex, "codex-A"); drain(claude)
+
+# One chat in two pairs, across projects: every group and every read carries its own pair's line.
+err, txt = claude.call("pair", {"session": "codex-B", "all_projects": True, "user_words": "pair with my other-project chat", "lead": "claude"})
+pairB = txt.split()[1]
+ok(not err and "you lead" in txt, f"a cross-project pair with an explicit mode ({pairB})")
+txt = drain(codex, "codex-B")
+ok("Claude leads: you review" in txt and "mode lead_reviewer" in txt, "the explicit mode is in place before the first wake")
+codex.call("send", {"pair_id": pair, "kind": "update", "text": "from pair A"}, thread="codex-A")
+codex.call("send", {"pair_id": pairB, "kind": "update", "text": "from pair B"}, thread="codex-B")
+err, txt = claude.call("inbox")
+blocks = txt.split("=== ")
+ga = next((b for b in blocks if b.startswith(f"pair {pair}")), ""); gb = next((b for b in blocks if b.startswith(f"pair {pairB}")), "")
+ok("Codex leads: you review" in ga and "from pair A" in ga and "you lead" in gb and "from pair B" in gb, "a mixed inbox groups each pair under its own mode and roles")
+ia, ib = ids_with(txt, "from pair A")[0], ids_with(txt, "from pair B")[0]
+err, txt = claude.call("inbox")
+ok(f"pair {pair} · lead_reviewer" in txt and f"pair {pairB} · lead_reviewer" in txt and ia in txt and ib in txt, "the recovery list labels each pair")
+err, ra = claude.call("read", {"message_id": ia, "offset": 0}); err, rb = claude.call("read", {"message_id": ib, "offset": 0})
+ok(ra.startswith(f"=== pair {pair}") and "Codex leads" in ra and rb.startswith(f"=== pair {pairB}") and "you lead" in rb, "read shows the right pair line for each")
+claude.call("ack", {"message_ids": [ia, ib]})
+err, txt = codex.call("inbox", {}, thread="codex-C")
+ok("from pair" not in txt, "an unrelated chat in the same folder sees nothing")
+err, txt = codex.call("status", {"pair_id": pairB}, thread="codex-A")
+ok(err, "the other pair's Codex chat can't see pair B")
+claude.call("disconnect", {"pair_id": pairB})
+
+# Codex starts a direct pair with an explicit mode; Claude sees it from the first message.
+w = len(received)
+err, txt = codex.call("pair", {"session": "claude-1", "mode": "discussion", "user_words": "pair with Claude, discussion only"}, thread="codex-C")
+pairC = txt.split()[1]
+ok(not err and "Mode discussion" in txt, f"Codex pairs with an explicit mode ({pairC})")
+ok(wait(lambda: len(received) == w + 1, 4), "Claude is woken once")
+txt = drain(claude)
+ok("mode discussion" in txt and f"pair {pairC} · discussion · rev 1" in txt, "Claude's first message shows the mode")
+err, txt = codex.call("pair", {"session": "claude-1"}, thread="codex-C")
+ok("Already paired" in txt and "nothing changed" in txt, "pairing again keeps the pair as it is")
+codex.call("disconnect", {"pair_id": pairC}, thread="codex-C")
+
+# /clear in the Claude chat: the new conversation can't reach the old pairs, and nothing wakes it.
+claude_record("claude-2")
+err, txt = claude.call("whoami")
+ok("Claude chat claude-2" in txt and "cleared or switched" in txt, "after /clear the bridge follows Claude's own record")
+err, txt = claude.call("status", {"pair_id": pair})
+ok(err, "the cleared chat can't reach the earlier conversation's pair")
+w = claude_wakes()
+codex.call("send", {"pair_id": pair, "kind": "update", "text": "sent after clear"}, thread="codex-A")
+time.sleep(2.5)
+ok(claude_wakes() == w, "no wake goes to the cleared chat's socket")
+err, txt = codex.call("status", {"pair_id": pair}, thread="codex-A")
+ok("cleared or switched" in txt, "the Codex side's status says why")
+claude_record("claude-1")
+err, txt = claude.call("whoami")
+ok("Claude chat claude-1" in txt, "resuming the conversation restores it")
+ok(wait(lambda: claude_wakes() == w + 1, 8), "and the waiting message wakes it")
+txt = drain(claude)
+ok("sent after clear" in txt, "the resumed chat reads it")
+claude.call("set_mode", {"pair_id": pair, "mode": "discussion", "user_words": "let's just discuss"})
+drain(codex, "codex-A")
+
+# Mixed versions: a chat served by a bridge from before modes.
+if OLD_BIN:
+    old = Mcp("codex", T, bin=OLD_BIN)
+    old.call("whoami", thread="codex-D")
+    err, txt = claude.call("pair", {"session": "codex-D"})
+    pairD = txt.split()[1]
+    ok(not err and "Mode discussion" in txt and "older agent-bridge" in txt and "ChatGPT" in txt, "an old peer: the pair falls back to discussion and names the app to restart")
+    err, txt = claude.call("set_mode", {"pair_id": pairD, "mode": "collaborative", "user_words": "both work"})
+    ok(err and "older agent-bridge" in txt, "an editing mode is refused while the old bridge runs")
+    err, txt = old.call("inbox", {}, thread="codex-D")
+    ok("Paired with" in txt, "the old bridge reads the announcement")
+    old.call("ack", {"message_ids": msg_ids(txt)}, thread="codex-D")
+    err, txt = old.call("send", {"pair_id": pairD, "kind": "request", "trigger": "finding", "text": "finding from the old bridge"}, thread="codex-D")
+    ok(not err, "the old bridge sends a finding")
+    dD = c.execute("SELECT deadline FROM pairs WHERE id=?", (pairD,)).fetchone()[0]
+    old.p.terminate(); old.p.wait()
+    new = Mcp("codex", T)
+    new.call("whoami", thread="codex-D")
+    err, txt = claude.call("set_mode", {"pair_id": pairD, "mode": "collaborative", "user_words": "both work"})
+    ok(not err and "now collaborative" in txt, "after a restart on the new bridge, collaborative is allowed")
+    err, txt = claude.call("inbox", {"pair_id": pairD})
+    ok("finding from the old bridge" in txt and c.execute("SELECT deadline FROM pairs WHERE id=?", (pairD,)).fetchone()[0] == dD, "the old bridge's finding and the deadline survive")
+    claude.call("ack", {"message_ids": msg_ids(txt)})
+    r = subprocess.run([OLD_BIN, "stop", pairD], env=ENV, capture_output=True, text=True)
+    err, txt = claude.call("status", {"pair_id": pairD})
+    ok(r.returncode == 0 and "revoked" in txt, "a stop written by the old bridge holds for the new one")
+    new.p.terminate()
+else:
+    print("SKIP mixed versions (set AGENT_BRIDGE_OLD_BIN; tests/old-bin.sh builds one)")
+
+# Migration: several new processes open a v0.3.0 database at the same moment.
+D2 = f"{T}/data-v030"; os.makedirs(D2)
+m = sqlite3.connect(f"{D2}/bridge.sqlite")
+m.executescript("""
+CREATE TABLE sessions (client TEXT NOT NULL, session TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '', socket TEXT, pid INTEGER, seen_at INTEGER NOT NULL, PRIMARY KEY (client, session));
+CREATE TABLE pairs (id TEXT PRIMARY KEY, a_client TEXT NOT NULL, a_session TEXT NOT NULL, a_project TEXT NOT NULL,
+  b_client TEXT NOT NULL, b_session TEXT NOT NULL, b_project TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL,
+  created_at INTEGER NOT NULL, deadline INTEGER NOT NULL, ended_at INTEGER, a_progress TEXT, a_progress_at INTEGER,
+  b_progress TEXT, b_progress_at INTEGER);
+CREATE TABLE codes (code TEXT PRIMARY KEY, client TEXT NOT NULL, session TEXT NOT NULL, project TEXT NOT NULL,
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE discussions (id TEXT PRIMARY KEY, pair_id TEXT NOT NULL, opened_by TEXT NOT NULL, trigger TEXT NOT NULL,
+  topic TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER);
+CREATE TABLE messages (id TEXT PRIMARY KEY, pair_id TEXT NOT NULL, discussion_id TEXT, from_client TEXT NOT NULL,
+  from_session TEXT NOT NULL, to_client TEXT NOT NULL, to_session TEXT NOT NULL, kind TEXT NOT NULL, trigger TEXT,
+  reply_to TEXT, body TEXT, body_len INTEGER NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER, lease_owner TEXT, lease_until INTEGER,
+  notified_at INTEGER, received_at INTEGER, acked_at INTEGER);
+CREATE TABLE events (at INTEGER NOT NULL, pair_id TEXT, kind TEXT NOT NULL, detail TEXT NOT NULL);
+""")
+m.execute("INSERT INTO pairs VALUES ('p-0ld0ld00','claude','c','/x','codex','x','/x','discussion','active',?,?,NULL,NULL,NULL,NULL,NULL)", (now, now + 3600))
+m.commit(); m.close()
+procs = [subprocess.Popen([BIN, "status"], env=dict(ENV, AGENT_BRIDGE_HOME=D2), stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(4)]
+codes = [p.wait(timeout=30) for p in procs]
+m = sqlite3.connect(f"{D2}/bridge.sqlite")
+cols = [r[1] for r in m.execute("PRAGMA table_info(pairs)")]
+ok(codes == [0, 0, 0, 0] and m.execute("PRAGMA user_version").fetchone()[0] == 2, "four processes upgrade one v0.3.0 database at once without an error")
+ok(cols.count("rev") == 1 and cols.count("lead") == 1, "each new column is added once")
+ok(m.execute("SELECT mode, rev, lead FROM pairs").fetchone() == ("discussion", 1, None), "the existing pair keeps its mode: no silent upgrade")
+m.close()
+
+# Pairing code, single use; codes start collaborative too, from either app; a failed pairing spends nothing.
+err, txt = claude.call("pair_code", {"mode": "discussion", "user_words": "pair in discussion mode"})
+code0 = txt.split("Pairing code: ")[1].split()[0]
+n_pairs = c.execute("SELECT COUNT(*) FROM pairs").fetchone()[0]
+err, txt = codex.call("accept_code", {"code": code0, "mode": "collaborative", "user_words": "both work"}, thread="codex-C")
+ok(err and "ask the user which" in txt, "a code and an acceptance that ask for different modes are refused")
+ok(c.execute("SELECT COUNT(*) FROM pairs").fetchone()[0] == n_pairs and c.execute("SELECT used FROM codes WHERE code=?", (code0,)).fetchone() == (0,),
+   "the failed pairing left no pair and the code unspent")
+err, txt = codex.call("accept_code", {"code": code0}, thread="codex-C")
+pc = txt.split()[1] if not err else ""
+ok(not err and "Mode discussion" in txt, "the code's own mode applies when Codex accepts it")
+codex.call("disconnect", {"pair_id": pc}, thread="codex-C")
+drain(claude)
 err, txt = codex.call("pair_code", {}, thread="codex-C")
 code = txt.split("Pairing code: ")[1].split()[0]
 err, txt = claude.call("accept_code", {"code": code})
 pair2 = txt.split()[1] if not err else ""
-ok(not err and pair2.startswith("p-") and pair2 != pair, f"pairing code works ({pair2})")
+ok(not err and pair2.startswith("p-") and pair2 != pair and "Mode collaborative" in txt, f"a Codex code starts a collaborative pair ({pair2})")
 err, txt = claude.call("accept_code", {"code": code})
 ok(err, "a used code is refused")
 
@@ -320,16 +590,17 @@ err, txt = codex.call("resume", {"pair_id": pair2}, thread="codex-C")
 ok(err, "an expired pair can't be resumed")
 
 # Stop command: only a real pair id ever touches the stop folder.
+flags = lambda: sorted(os.listdir(f"{DATA}/stop")) if os.path.isdir(f"{DATA}/stop") else []
+flags0 = flags()  # a stop from an earlier check may already be there
 victim = f"{T}/victim.txt"
 open(victim, "w").write("keep me")
 os.symlink(victim, f"{T}/link-to-victim")
 for bad in ["../../victim.txt", victim, f"{T}/link-to-victim", "../stop/ALL", "ALL", "p-zzzzzzzz", "p-1234", "P-0000000A"]:
     r = subprocess.run([BIN, "stop", bad], env=ENV, capture_output=True, text=True)
     ok(r.returncode != 0 and open(victim).read() == "keep me", f"stop refuses {bad!r} and touches no file")
-flags = lambda: sorted(os.listdir(f"{DATA}/stop")) if os.path.isdir(f"{DATA}/stop") else []
-ok(flags() == [], "invalid ids wrote no flag")
+ok(flags() == flags0, "invalid ids wrote no flag")
 r = subprocess.run([BIN, "stop", "p-00000000"], env=ENV, capture_output=True, text=True)
-ok(r.returncode != 0 and "nothing was stopped" in r.stderr and flags() == [], "an unknown, well-formed id stops nothing and says so")
+ok(r.returncode != 0 and "nothing was stopped" in r.stderr and flags() == flags0, "an unknown, well-formed id stops nothing and says so")
 r = subprocess.run([BIN, "stop", pair2], env=ENV, capture_output=True, text=True)
 ok(r.returncode == 0 and "written" in r.stdout and f"Confirmed: pair {pair2}" in r.stdout, "stopping a pair confirms it in the database")
 r = subprocess.run([BIN, "stop", pair2], env=ENV, capture_output=True, text=True)
