@@ -14,10 +14,11 @@ const LATEST_PROTOCOL: &str = "2025-06-18";
 pub fn serve(client: Client) -> Result<()> {
     let conn = db::open()?;
     db::sweep(&conn)?;
+    db::register_proc(&conn, client.as_str())?;
     let retrier = Retrier::start();
     // A Claude MCP process belongs to exactly one session: register it now so the Codex side can
     // find it, and wake this chat once if messages are waiting for it from before a restart.
-    let claude_me = if client == Client::Claude {
+    let mut claude_me = if client == Client::Claude {
         let me = identity::claude_self()?;
         identity::register(&conn, &me)?;
         rearm_pending_for(&conn, &me.session, retrier.owner())?;
@@ -68,7 +69,18 @@ pub fn serve(client: Client) -> Result<()> {
                     logged_meta = true;
                 }
                 let caller = match client {
-                    Client::Claude => Ok(claude_me.clone().expect("claude identity")),
+                    Client::Claude => {
+                        let me = claude_me.as_mut().expect("claude identity");
+                        if identity::refresh_claude(me) {
+                            // The chat was cleared or switched: this process now serves another
+                            // conversation. The earlier one's pairs stay with it, out of reach here.
+                            db::event(&conn, None, "claude_session_changed", "host record names another conversation");
+                            identity::register(&conn, me)?;
+                            rearm_pending_for(&conn, &me.session, retrier.owner())?;
+                            retrier.kick();
+                        }
+                        Ok(me.clone())
+                    }
                     Client::Codex => identity::codex_caller(meta),
                 };
                 let result = caller.and_then(|me| tools::call(&Ctx { conn: &conn, retrier: &retrier, me: &me }, name, &args));
@@ -87,6 +99,7 @@ pub fn serve(client: Client) -> Result<()> {
         };
         write_msg(&mut out, &resp)?;
     }
+    db::unregister_proc(&conn);
     Ok(())
 }
 

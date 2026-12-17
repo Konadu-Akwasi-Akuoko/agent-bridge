@@ -96,6 +96,11 @@ pub fn notify(conn: &Connection, msg_id: &str) -> Result<()> {
     let text = notice_text(from_label, &from_title, &pair_id);
     if to_client == "claude" {
         let sock = claude_socket(conn, &to_session)?.ok_or_else(|| anyhow!("no inbox socket known for that Claude chat"))?;
+        // The socket belongs to a Claude process, not a conversation: after `/clear` it would wake a
+        // different conversation. Hand off only while Claude's record still names this one.
+        if crate::identity::claude_session_current(conn, &to_session) == Some(false) {
+            bail!("that Claude chat was cleared or switched to another conversation; it gets the notice if it is resumed");
+        }
         notify_claude(&sock, &text)?;
     } else {
         notify_codex(&to_session, &text)?;

@@ -3,6 +3,10 @@
 //! Identity never comes from text an agent supplies:
 //! - Claude: every Claude Code session starts its own MCP processes, which inherit
 //!   `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_MESSAGING_SOCKET` from that session.
+//!   After `/clear` (or switching conversation) the same Claude process serves a new conversation
+//!   but its MCP processes keep the old variables. Claude's own per-process record,
+//!   `~/.claude/sessions/<claude pid>.json`, names the conversation the process serves now; the
+//!   bridge follows that record and never guesses from transcripts.
 //! - Codex: one app server hosts every thread and shares one MCP process, so identity comes from the
 //!   `_meta.threadId` the host attaches to each `tools/call`. No `threadId`, no service.
 use crate::util::{codex_home, home, project_root};
@@ -55,6 +59,60 @@ pub struct Caller {
     pub title: String,
     /// Claude only: the session's inbox socket.
     pub socket: Option<String>,
+    /// Claude only: the Claude Code process that started this bridge process.
+    pub host_pid: Option<u32>,
+    /// Claude only: the conversation this process served before the host switched it (`/clear`).
+    pub previous: Option<String>,
+    /// Claude only: whether Claude's own session record confirms the conversation.
+    pub host_check: HostCheck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCheck {
+    /// Claude's record for this process names the same conversation.
+    Same,
+    /// Claude's record names another conversation: the chat was cleared or switched.
+    Changed(String),
+    /// No usable record (file missing, unreadable, or for another process or socket).
+    Unknown,
+}
+
+/// The conversation Claude's own record says process `host_pid` serves, with its inbox socket.
+fn claude_host_record(host_pid: u32) -> Option<(String, Option<String>)> {
+    let path = home().join(format!(".claude/sessions/{host_pid}.json"));
+    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if v.get("pid").and_then(Value::as_u64) != Some(host_pid as u64) {
+        return None;
+    }
+    let session = v.get("sessionId").and_then(Value::as_str)?.to_string();
+    let socket = v.get("messagingSocketPath").and_then(Value::as_str).map(str::to_string);
+    Some((session, socket))
+}
+
+/// Compare a session with what Claude's record for `host_pid` says now. A record whose socket differs
+/// from the one the session registered is ignored: it can't be this process's record.
+pub fn claude_host_check(host_pid: u32, session: &str, socket: Option<&str>) -> HostCheck {
+    match claude_host_record(host_pid) {
+        Some((_, Some(rs))) if socket.is_some_and(|s| s != rs) => HostCheck::Unknown,
+        Some((s, _)) if s == session => HostCheck::Same,
+        Some((s, _)) => HostCheck::Changed(s),
+        None => HostCheck::Unknown,
+    }
+}
+
+/// For delivery and status: is a registered Claude session still the conversation its process serves?
+/// None when that can't be told.
+pub fn claude_session_current(conn: &Connection, session: &str) -> Option<bool> {
+    let (host, socket): (Option<i64>, Option<String>) = conn
+        .query_row("SELECT host_pid, socket FROM sessions WHERE client='claude' AND session=?1", params![session], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .ok()?;
+    match claude_host_check(host? as u32, session, socket.as_deref()) {
+        HostCheck::Same => Some(true),
+        HostCheck::Changed(_) => Some(false),
+        HostCheck::Unknown => None,
+    }
 }
 
 /// Identity of the Claude session that started this process.
@@ -63,14 +121,35 @@ pub fn claude_self() -> Result<Caller> {
         .map_err(|_| anyhow!("CLAUDE_CODE_SESSION_ID is not set: this server must be started by a Claude Code session"))?;
     let socket = std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok();
     let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-    Ok(Caller {
+    let host_pid = std::os::unix::process::parent_id();
+    let mut me = Caller {
         project: project_root(&cwd),
         title: claude_title(&session).unwrap_or_default(),
         client: Client::Claude,
         session,
         cwd,
         socket,
-    })
+        host_pid: Some(host_pid),
+        previous: None,
+        host_check: HostCheck::Unknown,
+    };
+    refresh_claude(&mut me);
+    Ok(me)
+}
+
+/// Follow Claude's own record if the host switched this process to another conversation.
+/// Returns true when the identity changed.
+pub fn refresh_claude(me: &mut Caller) -> bool {
+    let Some(host) = me.host_pid else { return false };
+    let check = claude_host_check(host, &me.session, me.socket.as_deref());
+    if let HostCheck::Changed(new) = &check {
+        me.previous = Some(std::mem::replace(&mut me.session, new.clone()));
+        me.title = claude_title(new).unwrap_or_default();
+        me.host_check = HostCheck::Same;
+        return true;
+    }
+    me.host_check = check;
+    false
 }
 
 /// Identity of the Codex thread behind one `tools/call`, from the host's `_meta`.
@@ -81,7 +160,17 @@ pub fn codex_caller(meta: Option<&Value>) -> Result<Caller> {
         .ok_or_else(|| anyhow!("Codex did not attach a threadId to this call, so the caller can't be verified; refusing"))?
         .to_string();
     let t = codex_thread(&thread)?.ok_or_else(|| anyhow!("Codex thread {thread} not found in Codex's state database"))?;
-    Ok(Caller { client: Client::Codex, project: project_root(&t.cwd), title: t.title, cwd: t.cwd, session: thread, socket: None })
+    Ok(Caller {
+        client: Client::Codex,
+        project: project_root(&t.cwd),
+        title: t.title,
+        cwd: t.cwd,
+        session: thread,
+        socket: None,
+        host_pid: None,
+        previous: None,
+        host_check: HostCheck::Unknown,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -223,10 +312,21 @@ pub fn claude_candidates(conn: &Connection) -> Result<Vec<Candidate>> {
 
 pub fn register(conn: &Connection, c: &Caller) -> Result<()> {
     conn.execute(
-        "INSERT INTO sessions(client,session,project,cwd,title,socket,pid,seen_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+        "INSERT INTO sessions(client,session,project,cwd,title,socket,pid,seen_at,bridge_version,host_pid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(client,session) DO UPDATE SET project=?3, cwd=?4, title=CASE WHEN ?5<>'' THEN ?5 ELSE title END,
-           socket=COALESCE(?6,socket), pid=?7, seen_at=?8",
-        params![c.client.as_str(), c.session, c.project, c.cwd, c.title, c.socket, std::process::id(), crate::util::now()],
+           socket=COALESCE(?6,socket), pid=?7, seen_at=?8, bridge_version=?9, host_pid=COALESCE(?10,host_pid)",
+        params![
+            c.client.as_str(),
+            c.session,
+            c.project,
+            c.cwd,
+            c.title,
+            c.socket,
+            std::process::id(),
+            crate::util::now(),
+            env!("CARGO_PKG_VERSION"),
+            c.host_pid
+        ],
     )?;
     Ok(())
 }
