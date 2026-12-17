@@ -117,7 +117,7 @@ To stop only one pair, run `agent-bridge stop <pair-id>` (ids look like `p-1a2b3
 
 Remove the bridge with `agent-bridge uninstall`. If any step can't be done, it carries on with the rest, then lists what is left and exits with status 1.
 
-Add `--purge` to also delete its data: the database and its journal files, and stop flags. Purge needs a valid `.agent-bridge` marker and, if there is a database, one that is the bridge's; otherwise nothing is deleted. Every bridge process holds `bridge.lock` shared for as long as it runs; purge takes it exclusively, so it refuses while a chat's bridge process is running (older versions are found with `lsof`), and no new one can start until it is done. It never follows a symbolic link, and works through the folder it opened, so swapping a folder for a link meanwhile can't send a deletion elsewhere. Other files stay; while any are left, so do the marker and the folder.
+Add `--purge` to also delete its data: the database and its journal files, and stop flags. Purge needs a valid `.agent-bridge` marker and, if there is a database, one that is the bridge's; otherwise nothing is deleted. Every bridge process holds a shared lock on the data folder for as long as it runs; purge takes that lock exclusively, so it refuses while a chat's bridge process is running (older versions are found with `lsof`), and no new one can start until it is done. It never follows a symbolic link, and works through the folder it opened, so swapping a folder for a link meanwhile can't send a deletion elsewhere. Other files stay; while any are left, so do the marker and the folder.
 
 ## How it works
 
