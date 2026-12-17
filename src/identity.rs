@@ -365,7 +365,7 @@ pub fn register(conn: &Connection, c: &Caller) -> Result<()> {
         "INSERT INTO sessions(client,session,project,cwd,title,socket,pid,seen_at,bridge_version,host_pid,host_verified) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
          ON CONFLICT(client,session) DO UPDATE SET project=?3, cwd=?4, title=CASE WHEN ?5<>'' THEN ?5 ELSE title END,
            socket=COALESCE(?6,socket), pid=?7, seen_at=?8, bridge_version=?9, host_pid=COALESCE(?10,host_pid),
-           host_verified=MAX(host_verified,?11)",
+           host_verified=CASE WHEN host_pid IS ?10 THEN MAX(host_verified,?11) ELSE ?11 END",
         params![
             c.client.as_str(),
             c.session,
@@ -394,4 +394,46 @@ pub fn claude_socket(conn: &Connection, session: &str) -> Result<Option<String>>
 pub fn matches(c: &Candidate, query: &str) -> bool {
     let hay = format!("{} {}", c.search, c.cwd.rsplit('/').next().unwrap_or("")).to_lowercase();
     query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claude(host: u32, verified: bool) -> Caller {
+        Caller {
+            client: Client::Claude,
+            session: "c-test".into(),
+            cwd: "/x".into(),
+            project: "/x".into(),
+            title: String::new(),
+            socket: None,
+            host_pid: Some(host),
+            previous: None,
+            host_check: HostCheck::Unknown,
+            verified,
+        }
+    }
+
+    /// A confirmation belongs to the Claude process that made it: another host starts unconfirmed.
+    #[test]
+    fn verification_is_per_host() {
+        let dir = std::env::temp_dir().join(format!("ab-verify-{}", std::process::id()));
+        let conn = crate::db::open_at(&dir).unwrap();
+        let flag = |c: &Connection| c.query_row("SELECT host_verified FROM sessions WHERE session='c-test'", [], |r| r.get::<_, i64>(0)).unwrap();
+        register(&conn, &claude(100, true)).unwrap();
+        assert_eq!(flag(&conn), 1);
+        register(&conn, &claude(100, false)).unwrap();
+        assert_eq!(flag(&conn), 1, "the same host keeps it");
+        let mut same = claude(100, false);
+        restore_verified(&conn, &mut same).unwrap();
+        assert!(same.verified);
+        let mut other = claude(200, false);
+        restore_verified(&conn, &mut other).unwrap();
+        assert!(!other.verified, "another host doesn't inherit it");
+        register(&conn, &other).unwrap();
+        assert_eq!(flag(&conn), 0, "and registering it resets the flag");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
