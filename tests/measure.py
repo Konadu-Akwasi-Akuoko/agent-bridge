@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Measure agent-bridge's cost on this Mac: processes, idle CPU and memory, wake latency, and memory
+over many pair/disconnect cycles.
+
+Runs the real binary against a fake Codex and a fake Claude inbox (nothing touches the real apps).
+Usage: python3 tests/measure.py [path/to/agent-bridge] [--idle SECONDS]
+Prints a Markdown report. Build with `cargo build --release` first and pass target/release/agent-bridge.
+
+Method:
+- Processes: one bridge process per Claude chat, plus one per Codex app server (the fake runs one).
+- Idle CPU: `ps -o time=` (CPU time used) read at the start and end of an idle window; CPU % is the
+  difference over the window's length. Memory is `ps -o rss=` at the end of the window.
+- Wake latency: from `send` returning in the Claude chat to the fake `codex queue` call being
+  recorded, then the Codex `inbox` round trip. The fake codex is a shell script, so its start-up
+  time is included.
+- Cycles: 50 pairs made and disconnected in a row; memory sampled every 0.1 s for the peak.
+"""
+import json, os, socket, sqlite3, statistics, subprocess, sys, tempfile, threading, time
+
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+BIN = os.path.abspath(args[0] if args else "target/release/agent-bridge")
+IDLE = int(sys.argv[sys.argv.index("--idle") + 1]) if "--idle" in sys.argv else 30
+T = tempfile.mkdtemp(prefix="agent-bridge-measure-")
+HOME, CODEX, DATA, P1 = f"{T}/home", f"{T}/codex", f"{T}/data", f"{T}/work/project"
+for d in (HOME, CODEX, DATA, f"{P1}/.git"):
+    os.makedirs(d, exist_ok=True)
+SOCK, CALLS, FAKE = f"{T}/claude.sock", f"{T}/codex-calls.log", f"{T}/fake-codex"
+with open(FAKE, "w") as f:
+    f.write(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{CALLS}"\nexit 0\n')
+os.chmod(FAKE, 0o755)
+db = sqlite3.connect(f"{CODEX}/state_5.sqlite")
+db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, name TEXT, source TEXT, archived INTEGER, updated_at INTEGER)")
+db.executemany("INSERT INTO threads VALUES (?,?,?,?,?,?,?)", [(f"codex-{i}", P1, f"chat {i}", None, "vscode", 0, int(time.time())) for i in range(1, 10)])
+db.commit(); db.close()
+
+srv = socket.socket(socket.AF_UNIX); srv.bind(SOCK); srv.listen(16)
+def serve():
+    while True:
+        try:
+            c, _ = srv.accept()
+        except OSError:
+            return
+        while c.recv(65536):
+            pass
+        c.close()
+threading.Thread(target=serve, daemon=True).start()
+
+ENV = dict(os.environ, HOME=HOME, CODEX_HOME=CODEX, AGENT_BRIDGE_HOME=DATA, AGENT_BRIDGE_CODEX_BIN=FAKE)
+for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET", "AGENT_BRIDGE_FAST_RETRY"):
+    ENV.pop(k, None)
+
+class Mcp:
+    def __init__(self, client, extra=None):
+        self.p = subprocess.Popen([BIN, "mcp", "--client", client], cwd=P1, env=dict(ENV, **(extra or {})),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.n = 0
+        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "m", "version": "0"}})
+    def rpc(self, method, params):
+        self.n += 1
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n"); self.p.stdin.flush()
+        return json.loads(self.p.stdout.readline())
+    def call(self, name, args=None, thread=None):
+        params = {"name": name, "arguments": args or {}}
+        if thread: params["_meta"] = {"threadId": thread}
+        r = self.rpc("tools/call", params)["result"]
+        if r["isError"]:
+            raise RuntimeError(r["content"][0]["text"])
+        return r["content"][0]["text"]
+
+def claude(i):
+    return Mcp("claude", {"CLAUDE_CODE_SESSION_ID": f"claude-{i}", "CLAUDE_CODE_MESSAGING_SOCKET": SOCK})
+
+def secs(cpu):
+    """`ps -o time=` value ([[dd-]hh:]mm:ss.ss) in seconds."""
+    days, _, rest = cpu.rpartition("-")
+    total = 0.0
+    for part in rest.split(":"):
+        total = total * 60 + float(part)
+    return total + (int(days) * 86400 if days else 0)
+
+def sample(pids):
+    out = subprocess.run(["/bin/ps", "-o", "pid=,rss=,time=", "-p", ",".join(map(str, pids))], capture_output=True, text=True).stdout
+    return {int(p): (int(r), secs(t)) for p, r, t in (l.split() for l in out.splitlines() if l.strip())}
+
+def idle(procs, label):
+    pids = [m.p.pid for m in procs]
+    a = sample(pids); t0 = time.time()
+    time.sleep(IDLE)
+    b = sample(pids); dt = time.time() - t0
+    cpu = [(b[p][1] - a[p][1]) / dt * 100 for p in pids]
+    rss = [b[p][0] / 1024 for p in pids]
+    return f"| {label} | {len(pids)} | {max(cpu):.3f} % | {sum(cpu):.3f} % | {max(rss):.1f} MB | {sum(rss):.1f} MB |"
+
+def ms(x):
+    return f"{x * 1000:.1f} ms"
+
+rows, notes = [], []
+codex = Mcp("codex")
+chats = [claude(1)]
+rows.append(idle([codex] + chats, "0 pairs, 1 Claude chat"))
+
+pairs = [chats[0].call("pair", {"session": "codex-1"}).split()[1]]
+rows.append(idle([codex] + chats, "1 pair"))
+
+for i in (2, 3):
+    chats.append(claude(i))
+    pairs.append(chats[-1].call("pair", {"session": f"codex-{i}"}).split()[1])
+chats.append(claude(4))  # an unrelated chat with no pair
+rows.append(idle([codex] + chats, "3 pairs + 1 unpaired chat"))
+
+# Wake latency: send in Claude -> codex queue recorded; then the Codex inbox round trip.
+def drain(thread):
+    txt = codex.call("inbox", {}, thread=thread)
+    ids = sorted(set(w for w in txt.replace("(", " ").replace(")", " ").split() if w.startswith("m-") and len(w) == 14))
+    codex.call("ack", {"message_ids": ids}, thread=thread)
+for i in range(1, len(pairs) + 1):
+    drain(f"codex-{i}")  # the pairing announcements, so each probe gets its own wake
+wake, read = [], []
+for k in range(20):
+    before = open(CALLS).read().count("\n") if os.path.exists(CALLS) else 0
+    chats[0].call("send", {"pair_id": pairs[0], "kind": "update", "text": f"latency probe {k}"})
+    t0 = time.perf_counter()
+    while (open(CALLS).read().count("\n") if os.path.exists(CALLS) else 0) == before:
+        if time.perf_counter() - t0 > 5:
+            raise RuntimeError("no wake within 5 s")
+        time.sleep(0.001)
+    wake.append(time.perf_counter() - t0)
+    t1 = time.perf_counter()
+    codex.call("inbox", {}, thread="codex-1")
+    read.append(time.perf_counter() - t1)
+    drain("codex-1")
+
+# 50 pair/disconnect cycles between a fresh Claude chat and one Codex thread.
+cyc = claude(9)
+watch = [cyc.p.pid, codex.p.pid]
+start = sample(watch)
+peak = {p: 0 for p in watch}
+stop = threading.Event()
+def peaks():
+    while not stop.is_set():
+        for p, (r, _) in sample(watch).items():
+            peak[p] = max(peak[p], r)
+        time.sleep(0.1)
+th = threading.Thread(target=peaks); th.start()
+t0 = time.time()
+rounds = []
+for _ in range(2):
+    for _ in range(50):
+        pid = cyc.call("pair", {"session": "codex-9"}).split()[1]
+        cyc.call("disconnect", {"pair_id": pid})
+    time.sleep(1)
+    rounds.append(sample(watch))
+took = time.time() - t0
+stop.set(); th.join()
+end = rounds[-1]
+
+chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+osv = subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip()
+ver = subprocess.run([BIN, "--version"], capture_output=True, text=True).stdout.strip()
+print(f"## Measurements ({ver}, {chip}, macOS {osv})\n")
+print(f"Idle window {IDLE} s per row. CPU from `ps -o time=` before and after; memory is `ps -o rss=` at the end.\n")
+print("| Setup | Bridge processes | CPU, busiest process | CPU, all | Memory, largest | Memory, all |")
+print("|---|---:|---:|---:|---:|---:|")
+print("\n".join(rows))
+print(f"\nWake latency over 20 messages (send returns -> codex queue recorded, fake codex included): median {ms(statistics.median(wake))}, max {ms(max(wake))}.")
+print(f"Codex `inbox` round trip: median {ms(statistics.median(read))}, max {ms(max(read))}.")
+mb = lambda s, p: f"{s[p][0] / 1024:.1f}"
+print(f"\nTwo rounds of 50 pair/disconnect cycles in {took:.1f} s. Memory (start -> after 50 -> after 100, peak):")
+print(f"Claude process {mb(start, cyc.p.pid)} -> {mb(rounds[0], cyc.p.pid)} -> {mb(rounds[1], cyc.p.pid)} MB, peak {peak[cyc.p.pid] / 1024:.1f} MB; "
+      f"Codex process {mb(start, codex.p.pid)} -> {mb(rounds[0], codex.p.pid)} -> {mb(rounds[1], codex.p.pid)} MB, peak {peak[codex.p.pid] / 1024:.1f} MB.")
+
+for m in [codex, cyc] + chats:
+    m.p.terminate()
+srv.close()
+import shutil; shutil.rmtree(T, ignore_errors=True)
