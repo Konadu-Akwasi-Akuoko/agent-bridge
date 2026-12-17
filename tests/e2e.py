@@ -809,30 +809,47 @@ def close_both():
         m.p.terminate(); m.p.wait()
 def open_both():
     return (Mcp("claude", P1, {"CLAUDE_CODE_SESSION_ID": "claude-1", "CLAUDE_CODE_MESSAGING_SOCKET": SOCK}), Mcp("codex", T))
+def send_ok(m, pid, text, **kw):
+    n0 = wakes()
+    err, txt = m.call("send", {"pair_id": pid, "kind": "update", "text": text}, **kw)
+    assert not err, txt
+    assert wait(lambda: wakes() > n0, 3), "no wake for " + text
+    return c.execute("SELECT id FROM messages WHERE body=?", (text,)).fetchone()[0]
+def requeue(mid):
+    c.execute("UPDATE messages SET state='queued', next_attempt_at=?, lease_owner=NULL, lease_until=NULL WHERE id=?", (int(time.time()), mid)); c.commit()
+def released_nothing(mid, text, label):
+    err, txt = codex.call("inbox", {}, thread="codex-A")
+    ok(not err and text not in txt, f"{label}: inbox works and releases nothing")
+    err, txt = codex.call("read", {"message_id": mid, "offset": 0}, thread="codex-A")
+    ok(err and text not in txt, f"{label}: read releases nothing")
+    ok(c.execute("SELECT body FROM messages WHERE id=?", (mid,)).fetchone() == (None,) and c.execute("SELECT state FROM pairs WHERE id=(SELECT pair_id FROM messages WHERE id=?)", (mid,)).fetchone()[0] != "active",
+       f"{label}: the pair is ended and its content deleted")
+
+# The deadline passes while both apps are open and idle, with a message waiting for a retry.
+pW = fresh_pair()
+mW = send_ok(claude, pW, "pending while idle at the deadline")
+c.execute("UPDATE pairs SET deadline=? WHERE id=?", (int(time.time()) - 1, pW)); requeue(mW)
+n = wakes()
+time.sleep(2.5)
+ok(wakes() == n, "a retry after the deadline, with both apps idle, wakes nobody")
+released_nothing(mW, "pending while idle at the deadline", "idle expiry")
+
+# While both apps are closed: a deadline that passes releases nothing when they come back.
 pX = fresh_pair()
-claude.call("send", {"pair_id": pX, "kind": "update", "text": "sent just before the deadline"})
-wait(lambda: wakes() > 0, 2)
+mX = send_ok(claude, pX, "sent just before the deadline")
 close_both()
-mX = c.execute("SELECT id FROM messages WHERE body='sent just before the deadline'").fetchone()[0]
-c.execute("UPDATE pairs SET deadline=? WHERE id=?", (int(time.time()) - 1, pX))
-c.execute("UPDATE messages SET state='queued', next_attempt_at=?, lease_owner=NULL, lease_until=NULL WHERE id=?", (int(time.time()), mX)); c.commit()
+c.execute("UPDATE pairs SET deadline=? WHERE id=?", (int(time.time()) - 1, pX)); requeue(mX)
 n = wakes()
 claude, codex = open_both()
 time.sleep(2.5)
 ok(wakes() == n, "a retry after the deadline wakes nobody")
-err, txt = codex.call("inbox", {}, thread="codex-A")
-ok("sent just before the deadline" not in txt, "and the inbox releases nothing")
-err, txt = codex.call("read", {"message_id": mX, "offset": 0}, thread="codex-A")
-ok(err and "sent just before" not in txt, "nor does read")
-ok(c.execute("SELECT body FROM messages WHERE id=?", (mX,)).fetchone() == (None,) and c.execute("SELECT state FROM pairs WHERE id=?", (pX,)).fetchone()[0] != "active",
-   "the pair is ended and its content deleted")
+released_nothing(mX, "sent just before the deadline", "expiry while closed")
 
 # A stop from Terminal while both apps are closed holds when they come back.
 pY = fresh_pair()
-claude.call("send", {"pair_id": pY, "kind": "update", "text": "waiting while the apps are closed"})
-wait(lambda: wakes() > n, 2)
+mY = send_ok(claude, pY, "waiting while the apps are closed")
 close_both()
-c.execute("UPDATE messages SET state='queued', next_attempt_at=?, lease_owner=NULL, lease_until=NULL WHERE body='waiting while the apps are closed'", (int(time.time()),)); c.commit()
+requeue(mY)
 r = subprocess.run([BIN, "stop", pY], env=ENV, capture_output=True, text=True)
 ok(r.returncode == 0 and f"Confirmed: pair {pY}" in r.stdout, "stop works with neither app running")
 n = wakes()
@@ -840,9 +857,11 @@ claude, codex = open_both()
 time.sleep(2.5)
 ok(wakes() == n, "nothing wakes after the apps come back")
 err, txt = codex.call("inbox", {}, thread="codex-A")
-ok("waiting while the apps are closed" not in txt, "the stopped pair releases nothing")
+ok(not err and "waiting while the apps are closed" not in txt, "the stopped pair releases nothing")
+err, txt = codex.call("read", {"message_id": mY, "offset": 0}, thread="codex-A")
+ok(err and "waiting while the apps are closed" not in txt, "nor does read")
 err, txt = claude.call("status", {"pair_id": pY})
-ok("revoked" in txt, "and both sides see it revoked")
+ok(not err and "revoked" in txt, "and both sides see it revoked")
 err, txt = codex.call("send", {"pair_id": pY, "kind": "update", "text": "after the stop"}, thread="codex-A")
 ok(err, "and can't send")
 
