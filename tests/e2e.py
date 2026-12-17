@@ -825,14 +825,28 @@ def released_nothing(mid, text, label):
     ok(c.execute("SELECT body FROM messages WHERE id=?", (mid,)).fetchone() == (None,) and c.execute("SELECT state FROM pairs WHERE id=(SELECT pair_id FROM messages WHERE id=?)", (mid,)).fetchone()[0] != "active",
        f"{label}: the pair is ended and its content deleted")
 
-# The deadline passes while both apps are open and idle, with a message waiting for a retry.
+# The deadline passes while both apps are open and idle, with a failed hand-off waiting for its
+# retry. The retrier alone must end the pair and delete the content: no tool is called until then.
 pW = fresh_pair()
-mW = send_ok(claude, pW, "pending while idle at the deadline")
-c.execute("UPDATE pairs SET deadline=? WHERE id=?", (int(time.time()) - 1, pW)); requeue(mW)
+open(f"{T}/codex-fail", "w").close()
+n0 = wakes()
+err, txt = claude.call("send", {"pair_id": pW, "kind": "update", "text": "pending while idle at the deadline"})
+assert not err, txt
+ok(wait(lambda: wakes() > n0, 3), "idle expiry: the first hand-off was tried (and failed)")
+mW = c.execute("SELECT id FROM messages WHERE body='pending while idle at the deadline'").fetchone()[0]
+ok(c.execute("SELECT state FROM messages WHERE id=?", (mW,)).fetchone()[0] == "queued", "idle expiry: the message waits for a retry")
+c.execute("UPDATE pairs SET deadline=? WHERE id=?", (int(time.time()) - 1, pW)); c.commit()
+os.remove(f"{T}/codex-fail")
 n = wakes()
-time.sleep(2.5)
-ok(wakes() == n, "a retry after the deadline, with both apps idle, wakes nobody")
-released_nothing(mW, "pending while idle at the deadline", "idle expiry")
+ok(wait(lambda: c.execute("SELECT state FROM pairs WHERE id=?", (pW,)).fetchone()[0] == "expired"
+        and c.execute("SELECT body FROM messages WHERE id=?", (mW,)).fetchone() == (None,), 5),
+   "idle expiry: the retrier ends the pair and deletes the content by itself")
+time.sleep(1.5)
+ok(wakes() == n, "idle expiry: the retry wakes nobody")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok(not err and "pending while idle at the deadline" not in txt, "idle expiry: inbox works and releases nothing")
+err, txt = codex.call("read", {"message_id": mW, "offset": 0}, thread="codex-A")
+ok(err and "pending while idle" not in txt, "idle expiry: read releases nothing")
 
 # While both apps are closed: a deadline that passes releases nothing when they come back.
 pX = fresh_pair()
