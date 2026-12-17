@@ -79,7 +79,13 @@ pub fn serve(client: Client) -> Result<()> {
                             rearm_pending_for(&conn, &me.session, retrier.owner())?;
                             retrier.kick();
                         }
-                        Ok(me.clone())
+                        if me.identity_lost() && name != "whoami" {
+                            Err(anyhow::anyhow!(
+                                "Claude's session record for this chat can't be read right now, so the bridge can't confirm which conversation is calling. Pair content and controls are withheld until it can. Try again in a moment; if this persists, restart the chat."
+                            ))
+                        } else {
+                            Ok(me.clone())
+                        }
                     }
                     Client::Codex => identity::codex_caller(meta),
                 };

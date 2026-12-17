@@ -9,7 +9,7 @@
 //!   bridge follows that record and never guesses from transcripts.
 //! - Codex: one app server hosts every thread and shares one MCP process, so identity comes from the
 //!   `_meta.threadId` the host attaches to each `tools/call`. No `threadId`, no service.
-use crate::util::{codex_home, home, project_root};
+use crate::util::{clean_text, codex_home, home, project_root};
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
@@ -65,6 +65,16 @@ pub struct Caller {
     pub previous: Option<String>,
     /// Claude only: whether Claude's own session record confirms the conversation.
     pub host_check: HostCheck,
+    /// Claude only: the record confirmed this process's conversation at least once. From then on an
+    /// unreadable record means the bridge can't tell who is calling, so it withholds pair content.
+    pub verified: bool,
+}
+
+impl Caller {
+    /// True when this Claude process could confirm its conversation before but can't now.
+    pub fn identity_lost(&self) -> bool {
+        self.verified && self.host_check == HostCheck::Unknown
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,17 +110,19 @@ pub fn claude_host_check(host_pid: u32, session: &str, socket: Option<&str>) -> 
     }
 }
 
-/// For delivery and status: is a registered Claude session still the conversation its process serves?
-/// None when that can't be told.
+/// For delivery, discovery and status: is a registered Claude session confirmed as the conversation
+/// its process serves? Some(false) when Claude's record names another conversation, or when a record
+/// that confirmed it before can't be read now. None for hosts that never wrote a usable record.
 pub fn claude_session_current(conn: &Connection, session: &str) -> Option<bool> {
-    let (host, socket): (Option<i64>, Option<String>) = conn
-        .query_row("SELECT host_pid, socket FROM sessions WHERE client='claude' AND session=?1", params![session], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+    let (host, socket, verified): (Option<i64>, Option<String>, i64) = conn
+        .query_row("SELECT host_pid, socket, host_verified FROM sessions WHERE client='claude' AND session=?1", params![session], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .ok()?;
     match claude_host_check(host? as u32, session, socket.as_deref()) {
         HostCheck::Same => Some(true),
         HostCheck::Changed(_) => Some(false),
+        HostCheck::Unknown if verified == 1 => Some(false),
         HostCheck::Unknown => None,
     }
 }
@@ -132,6 +144,7 @@ pub fn claude_self() -> Result<Caller> {
         host_pid: Some(host_pid),
         previous: None,
         host_check: HostCheck::Unknown,
+        verified: false,
     };
     refresh_claude(&mut me);
     Ok(me)
@@ -146,7 +159,11 @@ pub fn refresh_claude(me: &mut Caller) -> bool {
         me.previous = Some(std::mem::replace(&mut me.session, new.clone()));
         me.title = claude_title(new).unwrap_or_default();
         me.host_check = HostCheck::Same;
+        me.verified = true;
         return true;
+    }
+    if check == HostCheck::Same {
+        me.verified = true;
     }
     me.host_check = check;
     false
@@ -170,6 +187,7 @@ pub fn codex_caller(meta: Option<&Value>) -> Result<Caller> {
         host_pid: None,
         previous: None,
         host_check: HostCheck::Unknown,
+        verified: false,
     })
 }
 
@@ -219,7 +237,7 @@ pub fn codex_thread(id: &str) -> Result<Option<CodexThread>> {
     Ok(c.query_row(
         "SELECT cwd, COALESCE(NULLIF(name,''), title) FROM threads WHERE id=?1 AND archived=0",
         params![id],
-        |r| Ok(CodexThread { cwd: r.get(0)?, title: r.get(1)? }),
+        |r| Ok(CodexThread { cwd: r.get(0)?, title: clean_text(&r.get::<_, String>(1)?, 120) }),
     )
     .optional()?)
 }
@@ -238,7 +256,7 @@ pub fn codex_candidates() -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for row in rows {
         let (id, cwd, title, updated) = row?;
-        out.push(Candidate { client: Client::Codex, project: project_root(&cwd), session: id, title, cwd, updated, reachable: true });
+        out.push(Candidate { client: Client::Codex, project: project_root(&cwd), session: id, title: clean_text(&title, 120), cwd, updated, reachable: true });
     }
     Ok(out)
 }
@@ -273,7 +291,7 @@ pub fn claude_title(session: &str) -> Option<String> {
             }
             for k in ["customTitle", "aiTitle", "title"] {
                 if let Some(t) = v.get(k).and_then(Value::as_str) {
-                    title = Some(t.to_string());
+                    title = Some(clean_text(t, 120));
                 }
             }
         }
@@ -303,8 +321,10 @@ pub fn claude_candidates(conn: &Connection) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for row in rows {
         let (session, cwd, project, stored_title, socket, seen) = row?;
-        let title = claude_title(&session).unwrap_or(stored_title);
-        let reachable = socket.as_deref().is_some_and(socket_alive);
+        let title = claude_title(&session).unwrap_or_else(|| clean_text(&stored_title, 120));
+        // A live socket belongs to the Claude process; the conversation is reachable only while
+        // Claude's record still names it (not after /clear, until it is resumed).
+        let reachable = socket.as_deref().is_some_and(socket_alive) && claude_session_current(conn, &session) != Some(false);
         out.push(Candidate { client: Client::Claude, session, title, cwd, project, updated: seen, reachable });
     }
     Ok(out)
@@ -312,9 +332,10 @@ pub fn claude_candidates(conn: &Connection) -> Result<Vec<Candidate>> {
 
 pub fn register(conn: &Connection, c: &Caller) -> Result<()> {
     conn.execute(
-        "INSERT INTO sessions(client,session,project,cwd,title,socket,pid,seen_at,bridge_version,host_pid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        "INSERT INTO sessions(client,session,project,cwd,title,socket,pid,seen_at,bridge_version,host_pid,host_verified) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
          ON CONFLICT(client,session) DO UPDATE SET project=?3, cwd=?4, title=CASE WHEN ?5<>'' THEN ?5 ELSE title END,
-           socket=COALESCE(?6,socket), pid=?7, seen_at=?8, bridge_version=?9, host_pid=COALESCE(?10,host_pid)",
+           socket=COALESCE(?6,socket), pid=?7, seen_at=?8, bridge_version=?9, host_pid=COALESCE(?10,host_pid),
+           host_verified=MAX(host_verified,?11)",
         params![
             c.client.as_str(),
             c.session,
@@ -325,7 +346,8 @@ pub fn register(conn: &Connection, c: &Caller) -> Result<()> {
             std::process::id(),
             crate::util::now(),
             env!("CARGO_PKG_VERSION"),
-            c.host_pid
+            c.host_pid,
+            c.verified as i64
         ],
     )?;
     Ok(())
