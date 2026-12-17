@@ -36,7 +36,31 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_to ON messages(to_client, to_session, state);
 CREATE INDEX IF NOT EXISTS messages_due ON messages(state, next_attempt_at);
 CREATE TABLE IF NOT EXISTS events (at INTEGER NOT NULL, pair_id TEXT, kind TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS procs (pid INTEGER PRIMARY KEY, client TEXT NOT NULL, level INTEGER NOT NULL, version TEXT NOT NULL, started_at INTEGER NOT NULL);
 "#;
+
+/// Columns added after v0.3.0. Added in place, so a database from an older bridge keeps every pair,
+/// message and stop; the column default never changes an existing pair's mode.
+const COLUMNS: &[(&str, &str, &str)] = &[
+    ("pairs", "lead", "TEXT"),
+    ("pairs", "rev", "INTEGER NOT NULL DEFAULT 1"),
+    ("pairs", "mode_set_at", "INTEGER"),
+    ("pairs", "a_files", "TEXT"),
+    ("pairs", "a_files_at", "INTEGER"),
+    ("pairs", "b_files", "TEXT"),
+    ("pairs", "b_files_at", "INTEGER"),
+    ("messages", "asks_for_changes", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "rev", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "bridge_version", "TEXT"),
+    ("sessions", "host_pid", "INTEGER"),
+    ("codes", "mode", "TEXT"),
+    ("codes", "lead", "TEXT"),
+];
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// What this bridge process understands. 2: modes, revisions and file lists. Processes from before
+/// it (v0.3.0 and older) never write a row in `procs`, so they count as level 1.
+pub const PROTOCOL_LEVEL: i64 = 2;
 
 pub fn db_path() -> PathBuf {
     data_dir().join("bridge.sqlite")
@@ -60,8 +84,79 @@ pub fn open() -> Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
     Ok(conn)
+}
+
+/// Create or upgrade the schema inside one write transaction. Bridge processes that start at the same
+/// moment queue on the lock (busy timeout), and each re-reads the schema after taking it, so a column
+/// is added once and a half-upgraded database is never seen.
+fn migrate(conn: &Connection) -> Result<()> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let r = (|| -> Result<()> {
+        conn.execute_batch(SCHEMA)?;
+        for (table, col, decl) in COLUMNS {
+            let has: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=?1"),
+                params![col],
+                |r| r.get(0),
+            )?;
+            if has == 0 {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
+            }
+        }
+        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+        Ok(())
+    })();
+    match r {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e.context("upgrading the bridge database"));
+        }
+    }
+    Ok(())
+}
+
+/// Record this bridge process, so a peer can tell whether the process serving a chat is up to date.
+pub fn register_proc(conn: &Connection, client: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO procs(pid,client,level,version,started_at) VALUES (?1,?2,?3,?4,?5)",
+        params![std::process::id(), client, PROTOCOL_LEVEL, env!("CARGO_PKG_VERSION"), now()],
+    )?;
+    Ok(())
+}
+
+pub fn unregister_proc(conn: &Connection) {
+    let _ = conn.execute("DELETE FROM procs WHERE pid=?1", params![std::process::id()]);
+}
+
+pub fn pid_alive(pid: i64) -> bool {
+    pid > 0
+        && std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+/// Whether the bridge process that last served this chat is still running and predates modes.
+/// A chat whose process is gone (or never called) will be served next by the installed binary.
+pub fn endpoint_is_old(conn: &Connection, client: &str, session: &str) -> Result<bool> {
+    let pid: Option<i64> = conn
+        .query_row("SELECT pid FROM sessions WHERE client=?1 AND session=?2", params![client, session], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(pid) = pid else { return Ok(false) };
+    if pid as u32 == std::process::id() || !pid_alive(pid) {
+        return Ok(false);
+    }
+    let level: Option<i64> = conn.query_row("SELECT level FROM procs WHERE pid=?1", params![pid], |r| r.get(0)).optional()?;
+    Ok(level.unwrap_or(1) < PROTOCOL_LEVEL)
 }
 
 pub fn event(conn: &Connection, pair: Option<&str>, kind: &str, detail: &str) {
@@ -115,7 +210,8 @@ pub fn sweep(conn: &Connection) -> Result<()> {
         [],
     )?;
     tx.execute(
-        "UPDATE pairs SET a_progress=NULL, b_progress=NULL WHERE state IN ('expired','revoked','disconnected') AND (a_progress IS NOT NULL OR b_progress IS NOT NULL)",
+        "UPDATE pairs SET a_progress=NULL, b_progress=NULL, a_files=NULL, b_files=NULL WHERE state IN ('expired','revoked','disconnected')
+         AND (a_progress IS NOT NULL OR b_progress IS NOT NULL OR a_files IS NOT NULL OR b_files IS NOT NULL)",
         [],
     )?;
     tx.execute("DELETE FROM codes WHERE expires_at<=?1 OR used=1", params![t])?;
@@ -140,6 +236,12 @@ pub struct Pair {
     pub a_progress_at: Option<i64>,
     pub b_progress: Option<String>,
     pub b_progress_at: Option<i64>,
+    pub lead: Option<String>,
+    pub rev: i64,
+    pub a_files: Option<String>,
+    pub a_files_at: Option<i64>,
+    pub b_files: Option<String>,
+    pub b_files_at: Option<i64>,
 }
 
 impl Pair {
@@ -156,9 +258,17 @@ impl Pair {
     pub fn other(&self, side: &str) -> (&str, &str) {
         if side == "a" { (&self.b_client, &self.b_session) } else { (&self.a_client, &self.a_session) }
     }
+    pub fn client_of(&self, side: &str) -> &str {
+        if side == "a" { &self.a_client } else { &self.b_client }
+    }
+    /// A side's file list and when it was set.
+    pub fn files(&self, side: &str) -> (Vec<String>, Option<i64>) {
+        let (f, at) = if side == "a" { (&self.a_files, self.a_files_at) } else { (&self.b_files, self.b_files_at) };
+        (f.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default(), at)
+    }
 }
 
-const PAIR_COLS: &str = "id,a_client,a_session,a_project,b_client,b_session,b_project,mode,state,created_at,deadline,a_progress,a_progress_at,b_progress,b_progress_at";
+const PAIR_COLS: &str = "id,a_client,a_session,a_project,b_client,b_session,b_project,mode,state,created_at,deadline,a_progress,a_progress_at,b_progress,b_progress_at,lead,rev,a_files,a_files_at,b_files,b_files_at";
 
 fn row_pair(r: &rusqlite::Row) -> rusqlite::Result<Pair> {
     Ok(Pair {
@@ -177,6 +287,12 @@ fn row_pair(r: &rusqlite::Row) -> rusqlite::Result<Pair> {
         a_progress_at: r.get(12)?,
         b_progress: r.get(13)?,
         b_progress_at: r.get(14)?,
+        lead: r.get(15)?,
+        rev: r.get(16)?,
+        a_files: r.get(17)?,
+        a_files_at: r.get(18)?,
+        b_files: r.get(19)?,
+        b_files_at: r.get(20)?,
     })
 }
 
