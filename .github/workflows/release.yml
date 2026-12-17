@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the mixed-version check builds v0.3.0 from its tag
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Unit tests
+        run: cargo test --locked
+      - name: End-to-end test
+        run: |
+          cargo build --release --locked
+          echo "AGENT_BRIDGE_OLD_BIN=$(tests/old-bin.sh v0.3.0)" >> "$GITHUB_ENV"
+      - run: python3 tests/e2e.py target/release/agent-bridge
+      - name: Package (tag check, universal binary, signature, archive test)
+        run: scripts/package.sh "$GITHUB_REF_NAME"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          file="dist/agent-bridge-$ver-macos-universal.tar.gz"
+          awk -v v="$ver" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # Made by hand already: add the files.
+            gh release upload "$GITHUB_REF_NAME" "$file" "$file.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "$file" "$file.sha256"
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
