@@ -18,16 +18,18 @@ One Rust binary, one install per Mac user, used from every project. Nothing runs
 
 ### Prebuilt (Apple silicon and Intel)
 
-Each release has one universal binary in a `.tar.gz`, with its SHA-256 checksum. Check the checksum before you extract or run anything:
+Each release has one universal binary in a `.tar.gz`, with its SHA-256 checksum. The commands below run in a new empty folder, and each one runs only if the one before it worked, so nothing is extracted or run unless the download completed and the checksum matched:
 
 ```bash
 VER=0.5.0
 NAME="agent-bridge-$VER-macos-universal"
-curl -LO "https://github.com/Konadu-Akwasi-Akuoko/agent-bridge/releases/download/v$VER/$NAME.tar.gz"
-curl -LO "https://github.com/Konadu-Akwasi-Akuoko/agent-bridge/releases/download/v$VER/$NAME.tar.gz.sha256"
-shasum -a 256 -c "$NAME.tar.gz.sha256"
-tar -xzf "$NAME.tar.gz"
-"./$NAME/agent-bridge" install
+URL="https://github.com/Konadu-Akwasi-Akuoko/agent-bridge/releases/download/v$VER"
+cd "$(mktemp -d)" \
+  && curl -fLO "$URL/$NAME.tar.gz" \
+  && curl -fLO "$URL/$NAME.tar.gz.sha256" \
+  && shasum -a 256 -c "$NAME.tar.gz.sha256" \
+  && tar -xzf "$NAME.tar.gz" \
+  && "./$NAME/agent-bridge" install
 ```
 
 - The checksum shows the file is the one the release published. It doesn't prove who built it.
@@ -48,7 +50,9 @@ cargo build --release --locked
 2. Registers it at user scope: `claude mcp add --scope user agent-bridge …` and `codex mcp add agent-bridge …`.
 3. Creates the data folder, with a `.agent-bridge` marker file in it.
 
-Running it again changes nothing. If one registration fails, install stops and says why; run it again once the cause is fixed.
+Running it again changes nothing. If one registration fails, install stops and says why; run it again once the cause is fixed. If either app already has a server named agent-bridge that points somewhere else, install leaves it alone and tells you how to remove it.
+
+The data folder is `~/Library/Application Support/agent-bridge` (or `AGENT_BRIDGE_HOME`). The bridge uses a folder only if it made it, it is empty, or it already holds a bridge database; any other folder is refused untouched, and so is a folder, marker or database that is a symbolic link.
 
 Check the setup with `agent-bridge doctor`. Each line is:
 - **PASS**: checked and working;
@@ -111,7 +115,9 @@ agent-bridge stop
 
 To stop only one pair, run `agent-bridge stop <pair-id>` (ids look like `p-1a2b3c4d`; anything else is refused and changes nothing). Run `agent-bridge stop --clear` to allow new pairs again; stopped pairs stay ended. `agent-bridge status` and `agent-bridge doctor` show the state and check the setup.
 
-Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete its data: the database and its journal files, stop flags, and the marker. Nothing else in the folder is deleted, and the folder itself only goes once it is empty. A folder with neither the marker nor a bridge database is left alone.
+Remove the bridge with `agent-bridge uninstall`. If any step can't be done, it carries on with the rest, then lists what is left and exits with status 1.
+
+Add `--purge` to also delete its data: the database and its journal files, and stop flags. Purge needs a valid `.agent-bridge` marker and, if there is a database, one that is the bridge's; otherwise nothing is deleted. It refuses while a chat's bridge process still has the database open. It never follows a symbolic link, and works through the folder it opened, so swapping a folder for a link meanwhile can't send a deletion elsewhere. Other files stay; while any are left, so do the marker and the folder.
 
 ## How it works
 
@@ -142,14 +148,14 @@ There is no background service. Each Claude Code chat starts one bridge process 
 
 | Setup | Bridge processes | CPU, busiest process | Memory, largest | Memory, all |
 |---|---:|---:|---:|---:|
-| 0 pairs, 1 Claude chat | 2 | 0.000 % | 4.2 MB | 8.2 MB |
-| 1 pair | 2 | 0.000 % | 4.4 MB | 8.6 MB |
-| 3 pairs + 1 unpaired chat | 5 | 0.000 % | 4.4 MB | 21.5 MB |
+| 0 pairs, 1 Claude chat | 2 | 0.000 % | 4.4 MB | 8.4 MB |
+| 1 pair | 2 | 0.000 % | 4.5 MB | 8.9 MB |
+| 3 pairs + 1 unpaired chat | 5 | 0.000 % | 4.5 MB | 21.9 MB |
 
-- **CPU:** `ps -o time=` read before and after 30 idle seconds. It counts hundredths of a second and counted none, so each process used under 0.03 %.
+- **CPU:** `ps -o time=` read before and after 30 idle seconds. It counts hundredths of a second and counted none, so each process used less than 0.01 s in 30 s (about 0.033 %).
 - **Memory:** `ps -o rss=` at the end of each window.
-- **Wake-up:** 20 ms from `send` returning to the Codex wake being handed off (median of 20, including the start of the fake `codex`); a Codex `inbox` call takes 2.4 ms.
-- **No growth:** 100 pair/disconnect cycles took the Claude process from 4.0 to 5.0 MB after 50 and 5.1 MB after 100; the Codex process stayed at 5.0 MB.
+- **Delivery:** timed from just before `send` in the Claude chat, over 20 messages: the Codex wake for that chat's thread was handed off after 18.7 ms (median, including the start of the fake `codex`), and that chat's `inbox` showed the message after 21.4 ms.
+- **Many pairs:** 100 pair/disconnect cycles, alternating which app pairs and which disconnects, with one message each way per pair. The Claude process went from 4.0 MB to 4.9 MB after 50 and 5.0 MB after 100; the Codex process from 5.1 MB to 5.2 MB. Memory rose by about 1 MB at first, then levelled off.
 
 ## Limits
 
@@ -177,8 +183,8 @@ python3 tests/install.py target/release/agent-bridge
 python3 tests/measure.py target/release/agent-bridge
 ```
 
-- `tests/install.py` runs install, doctor, uninstall and purge in a throwaway home with fake `claude` and `codex` commands (`AGENT_BRIDGE_CLAUDE_BIN`, `AGENT_BRIDGE_CODEX_BIN`): repeated runs, a failing step, unrelated registrations that must survive, and files purge must not touch.
-- `tests/measure.py` prints the measurements below.
+- `tests/install.py` runs install, doctor, uninstall and purge in a throwaway home with fake `claude` and `codex` commands (`AGENT_BRIDGE_CLAUDE_BIN`, `AGENT_BRIDGE_CODEX_BIN`): repeated runs, a failing step, unrelated registrations that must survive, a registration that points elsewhere, files purge must not touch, foreign folders and databases, symbolic links in place of the marker, the database or `stop/`, and purge while a bridge process is running.
+- `tests/measure.py` prints the measurements under Cost above.
 - `RELEASE-CHECKLIST.md` lists what is checked by hand before a release: both real apps, Mac sleep, and a restart.
 
 `tests/e2e.py` runs the real binary against a fake Codex and a fake Claude inbox: discovery, pairing, codes, opaque wake-ups, inbox/ack, a third chat being blocked, every mode and switch from both sides, withdrawn change requests, file lists and simultaneous claims, one chat in two pairs, `/clear` and resume, controls, retries, expiry and stops while both apps are closed, the emergency stop, a restart, a database upgrade by four processes at once, and (with `AGENT_BRIDGE_OLD_BIN`) a v0.3.0 bridge as the other side. `tests/old-bin.sh` builds that older release from its git tag.

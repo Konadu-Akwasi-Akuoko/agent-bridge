@@ -32,3 +32,6 @@ Quit and reopen the ChatGPT app first, and start new Claude Code chats: chats th
 
 1. Download the archive and its `.sha256` from the release page in a browser, check it with `shasum -a 256 -c`, and run `install` from the extracted folder. If macOS refuses, Privacy & Security → Open Anyway works.
 2. `agent-bridge --version` shows the new version.
+3. A broken download stops the README install block: change one byte of the `.tar.gz` (or its `.sha256`) and run the block; it must stop at `shasum` with nothing extracted or installed.
+4. The published `.tar.gz` and `.sha256` match the archive `scripts/package.sh` made and tested locally (`cmp` both, or compare the checksums).
+5. `agent-bridge uninstall --purge` on a test folder (`AGENT_BRIDGE_HOME=/tmp/ab-test`) with a file of your own in it leaves that file, the marker and the folder.
