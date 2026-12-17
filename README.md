@@ -72,7 +72,7 @@ Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete it
   - Claude: each Claude session starts its own bridge process, which inherits that session's id and socket.
   - Codex: one app server serves every thread, so the bridge reads the `threadId` that Codex attaches to each tool call. A call without it is refused.
   - Ids that agents type in are never trusted.
-- **One wake per chat:** messages sent before the other chat calls `inbox` share one wake, and that `inbox` call returns all of them. A message that arrives after the read gets a new wake. If a wake has gone unread for 10 minutes, new content sends a fresh one.
+- **One wake per chat:** messages sent before the other chat calls `inbox` share one wake, and that `inbox` call returns all of them. A message that arrives after the read gets a new wake. If the last wake actually sent has gone unread for 10 minutes, new content sends a fresh one. Messages that joined that wake don't move the 10 minutes.
 - **Retries only on failure:** Claude's inbox socket and Codex's queue keep what they accept, so a wake that was handed off is never re-sent on a timer (that only made empty extra turns). A failed hand-off, such as a closed chat, is retried after 5 s, 30 s, 2 min, 10 min and 10 min, then shows as **undelivered**. It can still be read while the pair is valid. Retries stop when the pair is paused, stopped or expired.
 - **Stops:**
   - `stop` writes a flag file, synced to disk, that every bridge process checks before delivering or releasing anything. That works even if the database is locked. It then marks the pairs revoked in the database and deletes their queued content, and says whether that part was confirmed.

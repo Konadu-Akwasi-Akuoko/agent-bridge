@@ -238,6 +238,27 @@ ok(wait(lambda: wakes() == n0 + 2, 4), "a message after the read gets a new wake
 err, txt = codex.call("inbox", {}, thread="codex-A")
 codex.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread="codex-A")
 
+# Reminder timing counts from the last real wake, not from messages that joined it.
+def age_codex_wakes(secs):
+    c.execute("UPDATE messages SET notified_at=notified_at-? WHERE pair_id=? AND to_client='codex' AND state='notified'", (secs, pair)); c.commit()
+n = wakes()
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "minute 0"})
+ok(wait(lambda: wakes() == n + 1, 4), "minute 0: one wake")
+age_codex_wakes(360)
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "minute 6"})
+time.sleep(1.5)
+ok(wakes() == n + 1, "minute 6: joins the 6-minute-old wake")
+age_codex_wakes(360)
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "minute 12"})
+ok(wait(lambda: wakes() == n + 2, 4), "minute 12: the wake is 12 minutes old, so a fresh one goes out")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok(all(m in txt for m in ("minute 0", "minute 6", "minute 12")), "one inbox returns all three")
+codex.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread="codex-A")
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "minute 13"})
+ok(wait(lambda: wakes() == n + 3, 4), "after the read, the next update wakes at once")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+codex.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread="codex-A")
+
 # Failed hand-off: retried with backoff, then undelivered, still readable while the pair is valid.
 open(f"{T}/codex-fail", "w").close()
 n1 = wakes()

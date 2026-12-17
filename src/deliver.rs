@@ -21,7 +21,8 @@ use std::time::Duration;
 pub const BACKOFF: [i64; 5] = [5, 30, 120, 600, 600];
 
 /// A new message rides on a wake that is still outstanding (handed off, inbox not called yet) for
-/// this long. After that, new content sends a fresh wake, which also acts as a reminder.
+/// this long, counted from that wake's actual hand-off: a message that joins it keeps the wake's
+/// time, so steady traffic can't postpone the reminder. After that, new content sends a fresh wake.
 pub const JOIN_SECS: i64 = 600;
 
 /// Delay after attempt `i` (0-based). AGENT_BRIDGE_FAST_RETRY=1 makes every step 1 s (tests only).
@@ -185,12 +186,15 @@ impl Retrier {
             // One wake per chat and pair: if the recipient already has a wake outstanding for this
             // pair, this message joins it. Its `inbox` call returns every pending message at once.
             let joined = conn.execute(
-                "UPDATE messages SET state='notified', notified_at=?2, next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL
+                "UPDATE messages SET state='notified', next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL,
+                   notified_at=(SELECT MAX(o.notified_at) FROM messages o WHERE o.pair_id=messages.pair_id
+                     AND o.to_client=messages.to_client AND o.to_session=messages.to_session AND o.id<>messages.id
+                     AND o.state='notified' AND o.body IS NOT NULL)
                  WHERE id=?1 AND state='queued' AND EXISTS (
                    SELECT 1 FROM messages o WHERE o.pair_id=messages.pair_id AND o.to_client=messages.to_client
                      AND o.to_session=messages.to_session AND o.id<>messages.id AND o.state='notified'
-                     AND o.body IS NOT NULL AND o.notified_at>?3)",
-                params![id, t, t - JOIN_SECS],
+                     AND o.body IS NOT NULL AND o.notified_at>?2)",
+                params![id, t - JOIN_SECS],
             )?;
             if joined > 0 {
                 continue;
