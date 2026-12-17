@@ -205,12 +205,13 @@ run("install")
 # Purge deletes only the bridge's own files.
 open(f"{DATA}/sentinel.txt", "w").write("not the bridge's")
 open(f"{DATA}/.agent-bridge.tmp-backup", "w").write("a user's file with a marker-like name")
+open(f"{DATA}/bridge.lock", "w").write("a user's file the bridge doesn't make")
 os.makedirs(f"{DATA}/stop", exist_ok=True)
 open(f"{DATA}/stop/ALL", "w").write("1")
 open(f"{DATA}/stop/notes.txt", "w").write("not a flag")
 code, out = run("uninstall", "--purge")
 left = sorted(os.listdir(DATA)) if os.path.isdir(DATA) else []
-ok(code == 0 and left == [".agent-bridge", ".agent-bridge.tmp-backup", "sentinel.txt", "stop"] and os.listdir(f"{DATA}/stop") == ["notes.txt"], f"purge keeps files it doesn't own ({left})")
+ok(code == 0 and left == [".agent-bridge", ".agent-bridge.tmp-backup", "bridge.lock", "sentinel.txt", "stop"] and os.listdir(f"{DATA}/stop") == ["notes.txt"], f"purge keeps files it doesn't own ({left})")
 ok(open(f"{DATA}/sentinel.txt").read() == "not the bridge's", "the unrelated file is untouched")
 ok(others_intact(), "purge leaves unrelated registrations alone")
 code, out = run("uninstall", "--purge")
@@ -228,7 +229,7 @@ open(f"{DATA}/.agent-bridge", "w").write("This folder belongs to agent-bridge. `
 code, out = run("doctor")
 ok("isn't agent-bridge's" not in out, "a marker written by v0.4.0 is still accepted")
 
-os.remove(f"{DATA}/sentinel.txt"); os.remove(f"{DATA}/stop/notes.txt"); os.remove(f"{DATA}/.agent-bridge.tmp-backup")
+os.remove(f"{DATA}/sentinel.txt"); os.remove(f"{DATA}/stop/notes.txt"); os.remove(f"{DATA}/.agent-bridge.tmp-backup"); os.remove(f"{DATA}/bridge.lock")
 run("install"); run("uninstall", "--purge")
 ok(not os.path.exists(DATA), "purge removes the data folder when nothing else is in it")
 
@@ -292,6 +293,12 @@ procs = [subprocess.Popen([BIN, "status"], env=dict(ENV, AGENT_BRIDGE_HOME=RACE)
 outs = [p.communicate(timeout=30) for p in procs]
 ok(all(p.returncode == 0 for p in procs), "eight processes starting at once on a new folder all succeed" + ("" if all(p.returncode == 0 for p in procs) else f" ({[o[0][:120] for o in outs]})"))
 ok(sorted(n for n in os.listdir(RACE) if n.startswith(".agent-bridge")) == [".agent-bridge"], "and leave one marker, no temporary files")
+
+# A data folder given as a relative path is purged all the way.
+os.makedirs(f"{T}/rel", exist_ok=True)
+r = subprocess.run([BIN, "status"], env=dict(ENV, AGENT_BRIDGE_HOME="data-rel"), cwd=f"{T}/rel", capture_output=True, text=True)
+r = subprocess.run([BIN, "uninstall", "--purge"], env=dict(ENV, AGENT_BRIDGE_HOME="data-rel"), cwd=f"{T}/rel", capture_output=True, text=True)
+ok(r.returncode == 0 and not os.path.exists(f"{T}/rel/data-rel"), "purge of a relative data folder removes it" + ("" if r.returncode == 0 else f" ({r.stdout + r.stderr})"))
 
 # The data folder given as a link is refused.
 os.makedirs(f"{T}/real-data"); os.symlink(f"{T}/real-data", f"{T}/data-link")

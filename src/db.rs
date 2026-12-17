@@ -179,10 +179,13 @@ pub fn is_bridge_db(path: &Path) -> bool {
         }
         u + extra
     };
-    if Connection::open_with_flags(uri("?immutable=1"), ro).is_ok_and(|c| is_bridge_conn(&c)) {
-        return true;
-    }
     let side = |ext: &str| real.with_file_name(format!("{}-{ext}", name.to_string_lossy()));
+    let wal_has_data = std::fs::symlink_metadata(side("wal")).is_ok_and(|m| m.len() > 0);
+    if !wal_has_data {
+        return Connection::open_with_flags(uri("?immutable=1"), ro).is_ok_and(|c| is_bridge_conn(&c));
+    }
+    // Committed changes may still be in the WAL, where the main file alone would show an older
+    // state: read through it (which needs its -shm file, so nothing is created), or refuse.
     plain(&side("wal")) && plain(&side("shm")) && Connection::open_with_flags(uri("?mode=ro"), ro).is_ok_and(|c| is_bridge_conn(&c))
 }
 
@@ -253,32 +256,28 @@ pub fn claim_dir(dir: &Path) -> Result<()> {
     }
 }
 
-/// Lock file every bridge process holds shared for its whole life, so purge (which takes it
-/// exclusively) never runs beside one.
-pub const LIFE_LOCK: &str = "bridge.lock";
-
-/// Take the shared lifetime lock in `dir` for the rest of this process (kept in a static). Waits up
-/// to 5 s while a purge holds it.
+/// Hold a shared lock on the data folder itself for the rest of this process. Purge takes it
+/// exclusively, so it never runs beside a bridge process, and none starts while it runs. The lock is
+/// on the folder, not a file in it, so purge never has to delete it. Waits up to 5 s while a purge
+/// holds it.
 fn hold_life_lock(dir: &Path) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    static HELD: std::sync::Mutex<Vec<(PathBuf, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    static HELD: std::sync::Mutex<Vec<(PathBuf, OwnedFd)>> = std::sync::Mutex::new(Vec::new());
     let mut held = HELD.lock().unwrap();
     if held.iter().any(|(d, _)| d == dir) {
         return Ok(());
     }
-    let path = dir.join(LIFE_LOCK);
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-        .with_context(|| format!("open {} (it must be a plain file, not a link)", path.display()))?;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: valid C string; the result is checked before use.
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("open {}", dir.display()));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let start = std::time::Instant::now();
     // SAFETY: an open descriptor.
-    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+    while unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
         if start.elapsed() > Duration::from_secs(5) {
             bail!("agent-bridge uninstall --purge is deleting {} right now; start the chat again afterwards", dir.display());
         }
@@ -288,7 +287,7 @@ fn hold_life_lock(dir: &Path) -> Result<()> {
     if !marker_valid(dir)? {
         bail!("{} was purged while this process started; start the chat again", dir.display());
     }
-    held.push((dir.to_path_buf(), f));
+    held.push((dir.to_path_buf(), fd));
     Ok(())
 }
 
@@ -325,7 +324,7 @@ pub fn open_at(dir: &Path) -> Result<Connection> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    for p in [path.clone(), path.with_extension("sqlite-wal"), path.with_extension("sqlite-shm"), dir.join(LIFE_LOCK)] {
+    for p in [path.clone(), path.with_extension("sqlite-wal"), path.with_extension("sqlite-shm")] {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
             let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
         }

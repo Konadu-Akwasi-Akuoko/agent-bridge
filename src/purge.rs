@@ -163,8 +163,7 @@ fn marker_ok(dir: RawFd) -> Result<bool> {
     Ok(db::marker_text_ok(&text))
 }
 
-/// Delete the bridge's own files in `path`: its database and journal files, its lock file and stop
-/// flags (`ALL` or a pair id). Other files stay; while any are left, so do the marker and the folder.
+/// Delete the bridge's own files in `path`: its database and journal files and stop flags (`ALL` or a pair id). Other files stay; while any are left, so do the marker and the folder.
 pub fn purge(path: &Path) -> Result<()> {
     let dir = match open_dir(path) {
         Ok(d) => d,
@@ -202,18 +201,11 @@ pub fn purge(path: &Path) -> Result<()> {
         }
     };
 
-    // Every bridge process of this version holds the lifetime lock shared; taking it exclusively
-    // means none is running, and none can start until purge is done.
-    let lock = match open_at(d, db::LIFE_LOCK, libc::O_RDWR | libc::O_CREAT)? {
-        Ok(f) => f,
-        Err(e) => bail!("{} can't be opened ({e}); nothing was deleted", path.join(db::LIFE_LOCK).display()),
-    };
+    // Every bridge process of this version holds a shared lock on the folder for as long as it runs;
+    // taking it exclusively means none is running, and none can start until purge is done.
     // SAFETY: an open descriptor.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!(
-            "a chat's bridge process is still running (it holds {}). Close those chats or quit the apps, then run purge again; nothing was deleted.",
-            db::LIFE_LOCK
-        );
+    if unsafe { libc::flock(d, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        bail!("a chat's bridge process is still running (it holds a lock on {}). Close those chats or quit the apps, then run purge again; nothing was deleted.", path.display());
     }
     // Older bridge versions don't take that lock, so look for any process with the database open.
     let holders = db::db_holders(&path.join("bridge.sqlite"))?;
@@ -252,8 +244,6 @@ pub fn purge(path: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => println!("left {}: it isn't a plain folder", path.join("stop").display()),
     }
-    // The lock file goes while purge still holds it, so no process can take it meanwhile.
-    removed += remove_file_at(d, db::LIFE_LOCK)? as usize;
 
     // The marker goes last, and only when nothing else is left: a folder that keeps other files
     // stays marked, so a later install or purge still recognizes it.
@@ -271,6 +261,7 @@ pub fn purge(path: &Path) -> Result<()> {
         println!("deleted {removed} bridge files; left the empty folder {}", path.display());
         return Ok(());
     };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
     let pdir = open_dir(&std::fs::canonicalize(parent)?).with_context(|| format!("open {}", parent.display()))?;
     match stat_at(pdir.as_raw_fd(), name)? {
         Some(st) if st.st_dev == top.st_dev && st.st_ino == top.st_ino && is_dir(&st) => {
@@ -283,6 +274,5 @@ pub fn purge(path: &Path) -> Result<()> {
         }
         _ => println!("deleted {removed} bridge files; {} changed meanwhile, so it was left", path.display()),
     }
-    drop(lock);
     Ok(())
 }
