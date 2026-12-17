@@ -3,7 +3,7 @@ use crate::db::{self, PAIR_HOURS, Pair, get_pair, pairs_of, stop_all_active, sto
 use crate::deliver::Retrier;
 use crate::identity::{self, Caller, Candidate, Client, HostCheck};
 use crate::secrets;
-use crate::util::{hex_id, hhmm, human_secs, now, pairing_code};
+use crate::util::{clean_text, hex_id, hhmm, human_secs, now, pairing_code};
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -147,10 +147,11 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
     Ok(body + &unread_hint(ctx, name))
 }
 
-/// Messages this chat may be given: pair active, content present, and no change request that a later
-/// mode or lead change withdrew.
-const DELIVERABLE: &str = "m.state IN ('queued','notified','undelivered') AND p.state='active' AND m.body IS NOT NULL
-    AND NOT (m.asks_for_changes=1 AND m.rev<p.rev)";
+/// Messages this chat may be given: pair active and before its deadline (checked against the clock
+/// here, not only by the last sweep), content present, and no change request that a later mode or
+/// lead change withdrew.
+const DELIVERABLE: &str = "m.state IN ('queued','notified','undelivered') AND p.state='active' AND p.deadline>unixepoch()
+    AND m.body IS NOT NULL AND NOT (m.asks_for_changes=1 AND m.rev<p.rev)";
 
 fn unread_hint(ctx: &Ctx, tool: &str) -> String {
     if tool == "inbox" {
@@ -174,10 +175,19 @@ fn my_pair(ctx: &Ctx, id: &str) -> Result<(Pair, &'static str)> {
     Ok((p, side))
 }
 
+/// A pair that hasn't ended: not stopped, disconnected or expired, and its deadline not passed, checked
+/// now rather than trusting the last sweep. Paused pairs count; nothing is delivered for them.
+fn pair_open(p: &Pair) -> bool {
+    matches!(p.state.as_str(), "active" | "paused") && !stop_flag(&p.id) && p.deadline > now()
+}
+
 fn live_pair(ctx: &Ctx, id: &str) -> Result<(Pair, &'static str)> {
     let (p, side) = my_pair(ctx, id)?;
     if stop_flag(&p.id) {
         bail!("pair {id} was stopped from Terminal");
+    }
+    if p.deadline <= now() && matches!(p.state.as_str(), "active" | "paused") {
+        bail!("pair {id} has passed its deadline");
     }
     match p.state.as_str() {
         "active" => Ok((p, side)),
@@ -186,13 +196,21 @@ fn live_pair(ctx: &Ctx, id: &str) -> Result<(Pair, &'static str)> {
     }
 }
 
+/// The other chat's title, made safe to show in a bridge line.
 fn other_title(conn: &Connection, client: &str, session: &str) -> String {
-    if client == "codex" {
-        return identity::codex_thread(session).ok().flatten().map(|t| t.title).unwrap_or_default();
-    }
-    identity::claude_title(session)
-        .or_else(|| conn.query_row("SELECT title FROM sessions WHERE client='claude' AND session=?1", params![session], |r| r.get(0)).optional().ok().flatten())
-        .unwrap_or_default()
+    let t = if client == "codex" {
+        identity::codex_thread(session).ok().flatten().map(|t| t.title).unwrap_or_default()
+    } else {
+        identity::claude_title(session)
+            .or_else(|| conn.query_row("SELECT title FROM sessions WHERE client='claude' AND session=?1", params![session], |r| r.get(0)).optional().ok().flatten())
+            .unwrap_or_default()
+    };
+    clean_text(&t, 120)
+}
+
+/// A folder path made safe to show in a bridge line.
+fn shown_path(p: &str) -> String {
+    clean_text(p, 300)
 }
 
 // ---------- modes ----------
@@ -270,6 +288,13 @@ fn apply_mode_tx(ctx: &Ctx, p: &Pair, side: &str, mode: &str, lead: Option<&str>
     if p.mode == mode && p.lead.as_deref() == lead {
         return Ok(None);
     }
+    // Only a running pair changes its agreement: a paused one keeps it until it is resumed.
+    if stop_flag(&p.id) || p.deadline <= now() || !matches!(p.state.as_str(), "active" | "paused") {
+        bail!("pair {} has ended; pair again instead", p.id);
+    }
+    if p.state == "paused" {
+        bail!("pair {} is paused; the user can resume it first, then change the mode", p.id);
+    }
     let (oc, os) = p.other(side);
     if is_editing(mode) && db::endpoint_is_old(ctx.conn, oc, os)? {
         bail!(
@@ -294,12 +319,18 @@ fn apply_mode_tx(ctx: &Ctx, p: &Pair, side: &str, mode: &str, lead: Option<&str>
          WHERE pair_id=?1 AND asks_for_changes=1 AND rev<?2 AND state IN ('queued','notified','undelivered','received')",
         params![p.id, rev],
     )?;
-    db::event(
+    // An earlier agreement notice the peer hasn't read yet is out of date: this one replaces it.
+    ctx.conn.execute(
+        "UPDATE messages SET state='superseded', body=NULL, next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL
+         WHERE pair_id=?1 AND trigger='agreement' AND state IN ('queued','notified','undelivered')",
+        params![p.id],
+    )?;
+    db::event_tx(
         ctx.conn,
         Some(&p.id),
         "mode",
         &format!("{} -> {mode}{} rev {rev} by {} (user asked); {withdrawn} change request(s) withdrawn", p.mode, lead.map(|l| format!(" lead={l}")).unwrap_or_default(), ctx.me.client.as_str()),
-    );
+    )?;
     let now_p = Pair { mode: mode.to_string(), lead: lead.map(str::to_string), rev, ..p.clone() };
     let peer_view = roles_text(mode, lead, Some(oc));
     enqueue_system(
@@ -312,6 +343,7 @@ fn apply_mode_tx(ctx: &Ctx, p: &Pair, side: &str, mode: &str, lead: Option<&str>
             ctx.me.client.label(),
             if withdrawn > 0 { format!(" {withdrawn} earlier change request(s) were withdrawn; ask again if one still applies.") } else { String::new() }
         ),
+        Some("agreement"),
     )?;
     Ok(Some((rev, withdrawn)))
 }
@@ -325,9 +357,13 @@ fn whoami(ctx: &Ctx) -> Result<String> {
         "{} chat {}\ntitle: {}\nproject: {}\n",
         me.client.label(),
         me.session,
-        if me.title.is_empty() { "(none)" } else { &me.title },
-        me.project
+        if me.title.is_empty() { "(none)".to_string() } else { clean_text(&me.title, 120) },
+        shown_path(&me.project)
     );
+    if me.identity_lost() {
+        out += "session check: Claude's session record can't be read now, so the bridge can't confirm which conversation this is. Pair content and controls are withheld until it can; if this persists, restart the chat.\n";
+        return Ok(out);
+    }
     if me.client == Client::Claude {
         out += match (&me.host_check, &me.previous) {
             (_, Some(prev)) => format!(
@@ -374,7 +410,7 @@ fn find_sessions(ctx: &Ctx, a: &Value) -> Result<String> {
             "No {} chat{} in {}{}. {}",
             ctx.me.client.other().label(),
             if q.is_empty() { String::new() } else { format!(" matching {q:?}") },
-            if all { "any project".to_string() } else { format!("this project ({})", ctx.me.project) },
+            if all { "any project".to_string() } else { format!("this project ({})", shown_path(&ctx.me.project)) },
             if ctx.me.client.other() == Client::Claude { " (a Claude chat appears once it has started with the bridge installed)" } else { "" },
             if all { "" } else { "Other projects are searched only if the user asks." }
         ));
@@ -384,10 +420,10 @@ fn find_sessions(ctx: &Ctx, a: &Value) -> Result<String> {
         out += &format!(
             "- session {} | \"{}\" | {} | last active {}{}\n",
             c.session,
-            c.title,
-            c.cwd,
+            clean_text(&c.title, 120),
+            shown_path(&c.cwd),
             hhmm(c.updated),
-            if c.reachable { "" } else { " | not reachable now (chat closed?)" }
+            if c.reachable { "" } else { " | not reachable now (chat closed, or cleared: it returns if that conversation is resumed)" }
         );
     }
     out += "If more than one could be the chat the user means, ask them which before pairing.";
@@ -440,29 +476,32 @@ fn create_pair_tx(ctx: &Ctx, a: (&str, &str, &str), b: (&str, &str, &str), mode:
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,'active',?10,?11)",
         params![id, a.0, a.1, a.2, b.0, b.1, b.2, mode, lead, t, t + PAIR_HOURS * 3600],
     )?;
-    db::event(ctx.conn, Some(&id), "paired", &format!("{}:{} <-> {}:{} mode {mode}", a.0, a.1, b.0, b.1));
+    db::event_tx(ctx.conn, Some(&id), "paired", &format!("{}:{} <-> {}:{} mode {mode}", a.0, a.1, b.0, b.1))?;
     Ok((get_pair(ctx.conn, &id)?.ok_or_else(|| anyhow!("pair vanished"))?, true))
 }
 
 /// Queue a bridge-authored message (pairing, control changes) for the other side of a pair.
-/// The caller wakes it with `retrier.kick()` after its transaction commits.
-fn enqueue_system(ctx: &Ctx, p: &Pair, to: (&str, &str), text: &str) -> Result<()> {
+/// The caller wakes it with `retrier.kick()` after its transaction commits. `trigger` "agreement"
+/// marks a mode or role change: it always gets a wake of its own.
+fn enqueue_system(ctx: &Ctx, p: &Pair, to: (&str, &str), text: &str, trigger: Option<&str>) -> Result<()> {
     let id = hex_id("m-", 6);
     let t = now();
     ctx.conn.execute(
-        "INSERT INTO messages(id,pair_id,from_client,from_session,to_client,to_session,kind,body,body_len,state,created_at,next_attempt_at,lease_owner,lease_until,rev)
-         VALUES (?1,?2,?3,?4,?5,?6,'system',?7,?8,'queued',?9,?9,?10,?11,?12)",
-        params![id, p.id, ctx.me.client.as_str(), ctx.me.session, to.0, to.1, text, text.len() as i64, t, ctx.retrier.owner(), t + 60, p.rev],
+        "INSERT INTO messages(id,pair_id,from_client,from_session,to_client,to_session,kind,trigger,body,body_len,state,created_at,next_attempt_at,lease_owner,lease_until,rev)
+         VALUES (?1,?2,?3,?4,?5,?6,'system',?13,?7,?8,'queued',?9,?9,?10,?11,?12)",
+        params![id, p.id, ctx.me.client.as_str(), ctx.me.session, to.0, to.1, text, text.len() as i64, t, ctx.retrier.owner(), t + 60, p.rev, trigger],
     )?;
     Ok(())
 }
 
 fn pair_announcement(ctx: &Ctx, p: &Pair, to_client: &str) -> String {
+    // The title and folder come from outside the bridge: one line each, and never a credential.
+    let safe = |t: String| if secrets::find(&t).is_some() { "(hidden)".to_string() } else { t };
     format!(
         "Paired with {} chat \"{}\" ({}). Pair {}, mode {} (revision {}): {}. Ends {} unless the user extends it. Please send your pairing summary now: one `send` with kind=summary covering your relevant prior work, decisions, findings and open tasks.",
         ctx.me.client.label(),
-        ctx.me.title,
-        ctx.me.project,
+        safe(clean_text(&ctx.me.title, 120)),
+        safe(shown_path(&ctx.me.project)),
         p.id,
         p.mode,
         p.rev,
@@ -478,7 +517,7 @@ fn pair_tx(ctx: &Ctx, me: (&str, &str, &str), other: (&str, &str, &str), me_firs
     let (sa, sb) = if me_first { (me, other) } else { (other, me) };
     let (p, created) = create_pair_tx(ctx, sa, sb, &mode, lead.as_deref())?;
     if created {
-        enqueue_system(ctx, &p, (other.0, other.1), &pair_announcement(ctx, &p, other.0))?;
+        enqueue_system(ctx, &p, (other.0, other.1), &pair_announcement(ctx, &p, other.0), None)?;
         return Ok((p, note));
     }
     // Pairing again with the same chat keeps the pair as it is, unless the user asked for a mode.
@@ -505,12 +544,12 @@ fn pair(ctx: &Ctx, a: &Value) -> Result<String> {
         .ok_or_else(|| anyhow!("no {} chat with session {target}", ctx.me.client.other().label()))?;
     if c.project != ctx.me.project {
         if !all {
-            bail!("that chat is in another project ({}); pairing across projects needs the user to ask for it (all_projects=true, user_words)", c.project);
+            bail!("that chat is in another project ({}); pairing across projects needs the user to ask for it (all_projects=true, user_words)", shown_path(&c.project));
         }
         user_words(a, "Pairing across projects")?;
     }
     if c.client == Client::Claude && !c.reachable {
-        bail!("that Claude chat isn't reachable now; ask the user to open it");
+        bail!("that Claude chat isn't reachable now: it is closed, or it was cleared (/clear) and serves another conversation. Ask the user to open or resume it");
     }
     let me = ctx.me;
     let (p, note) = in_tx(ctx.conn, || {
@@ -521,7 +560,7 @@ fn pair(ctx: &Ctx, a: &Value) -> Result<String> {
         "Paired: {} with {} chat \"{}\". Mode {}: {}. Ends {} ({} left). The other chat has been woken.{note}\nNext: send your pairing summary (send kind=summary pair_id={}).",
         p.id,
         c.client.label(),
-        c.title,
+        clean_text(&c.title, 120),
         p.mode,
         roles_text(&p.mode, p.lead.as_deref(), Some(me.client.as_str())),
         hhmm(p.deadline),
@@ -573,9 +612,12 @@ fn accept_code(ctx: &Ctx, a: &Value) -> Result<String> {
         if client == me.client.as_str() {
             bail!("that code was made by a {} chat; codes pair Claude with Codex", me.client.label());
         }
+        if client == "claude" && identity::claude_session_current(ctx.conn, &session) == Some(false) {
+            bail!("the Claude chat that made this code was cleared (/clear) or switched to another conversation, so it can't be paired now. Ask the user to resume that conversation, or make a new code from the Claude chat.");
+        }
         if project != me.project {
             if !flag(a, "all_projects") {
-                bail!("that code comes from another project ({project}); the user must ask for a cross-project pair (all_projects=true, user_words)");
+                bail!("that code comes from another project ({}); the user must ask for a cross-project pair (all_projects=true, user_words)", shown_path(&project));
             }
             user_words(a, "Pairing across projects")?;
         }
@@ -685,7 +727,7 @@ fn send_tx(ctx: &Ctx, a: &Value) -> Result<String> {
                     "INSERT INTO discussions(id,pair_id,opened_by,trigger,topic,state,created_at) VALUES (?1,?2,?3,?4,'','open',?5)",
                     params![id, p.id, ctx.me.client.as_str(), tr, now()],
                 )?;
-                db::event(ctx.conn, Some(&p.id), "discussion_opened", &format!("{id} {tr}"));
+                db::event_tx(ctx.conn, Some(&p.id), "discussion_opened", &format!("{id} {tr}"))?;
                 discussion = Some(id);
             }
         }
@@ -719,7 +761,7 @@ fn send_tx(ctx: &Ctx, a: &Value) -> Result<String> {
         Some(f) => claim_files(ctx, &p, side, f)?,
         None => String::new(),
     };
-    db::event(ctx.conn, Some(&p.id), "sent", &format!("{id} {kind} {} bytes{}", text.len(), if changes { " asks_for_changes" } else { "" }));
+    db::event_tx(ctx.conn, Some(&p.id), "sent", &format!("{id} {kind} {} bytes{}", text.len(), if changes { " asks_for_changes" } else { "" }))?;
     Ok(format!(
         "Queued {id} ({kind}{}{}) for the {} chat; it is being woken. Delivery shows in status (notified -> received).{warning}",
         discussion.map(|d| format!(", discussion {d}")).unwrap_or_default(),
@@ -764,40 +806,41 @@ fn parse_files(a: &Value) -> Result<Option<Vec<String>>> {
     Ok(Some(out))
 }
 
-/// One spelling per file: symlinks and `..` resolved, so two lists that name the same file match.
+/// One spelling per file: symlinks and `..` resolved by the file system, so two lists that name the
+/// same file match.
 fn normalize_path(raw: &str) -> Result<String> {
-    if raw.is_empty() || raw.len() > MAX_PATH || raw.contains('\0') {
-        bail!("file paths must be 1 to {MAX_PATH} characters");
+    if raw.is_empty() || raw.len() > MAX_PATH || raw.chars().any(char::is_control) {
+        bail!("file paths must be 1 to {MAX_PATH} characters, with no control characters");
     }
     let p = Path::new(raw);
     if !p.is_absolute() {
         bail!("file paths must be absolute: {raw}");
     }
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return Ok(c.to_string_lossy().into_owned());
-    }
-    // A file that doesn't exist yet: resolve its folder, keep its name.
-    let clean = lexical(p);
-    if let (Some(parent), Some(name)) = (clean.parent(), clean.file_name())
-        && let Ok(cp) = std::fs::canonicalize(parent)
-    {
-        return Ok(cp.join(name).to_string_lossy().into_owned());
-    }
-    Ok(clean.to_string_lossy().into_owned())
-}
-
-fn lexical(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
+    let out = match std::fs::canonicalize(p) {
+        Ok(c) => c,
+        Err(_) => {
+            // Not there yet: resolve the longest part that exists, so `..` keeps its file-system
+            // meaning through symlinks, then add the names that don't exist yet.
+            let comps: Vec<Component> = p.components().collect();
+            let (mut base, i) = (1..comps.len())
+                .rev()
+                .find_map(|i| std::fs::canonicalize(comps[..i].iter().collect::<PathBuf>()).ok().map(|c| (c, i)))
+                .ok_or_else(|| anyhow!("can't resolve {raw}"))?;
+            for c in &comps[i..] {
+                match c {
+                    Component::Normal(n) => base.push(n),
+                    Component::CurDir => {}
+                    _ => bail!("{raw}: `..` after a folder that doesn't exist yet can't be resolved"),
+                }
             }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
+            base
         }
+    };
+    let s = out.to_string_lossy().into_owned();
+    if s.len() > MAX_PATH {
+        bail!("{raw} resolves to a path longer than {MAX_PATH} characters");
     }
-    out
+    Ok(s)
 }
 
 /// Replace a side's file list (or release it) and warn about overlap with the other side's fresh
@@ -812,7 +855,7 @@ fn claim_files(ctx: &Ctx, p: &Pair, side: &str, files: Vec<String>) -> Result<St
         &format!("UPDATE pairs SET {side}_files=?1, {side}_files_at=?2 WHERE id=?3"),
         params![json, if files.is_empty() { None } else { Some(t) }, p.id],
     )?;
-    db::event(ctx.conn, Some(&p.id), "files", &format!("{} n={}", ctx.me.client.as_str(), files.len()));
+    db::event_tx(ctx.conn, Some(&p.id), "files", &format!("{} n={}", ctx.me.client.as_str(), files.len()))?;
     if files.is_empty() {
         return Ok("\nYour files are released.".into());
     }
@@ -918,10 +961,10 @@ fn inbox_tx(ctx: &Ctx, a: &Value) -> Result<String> {
     let mut out = String::new();
     for pair_id in &order {
         // Re-check right before release: the pair may have been stopped since the query.
-        if stop_flag(pair_id) {
+        let Some(p) = get_pair(ctx.conn, pair_id)? else { continue };
+        if !pair_open(&p) {
             continue;
         }
-        let Some(p) = get_pair(ctx.conn, pair_id)? else { continue };
         out += &format!("=== {}\n", pair_line(ctx.conn, &p, me));
         for (id, _, disc, from, kind, trigger, reply_to, body, created, changes) in rows.iter().filter(|r| &r.1 == pair_id) {
             let body = body.clone().unwrap_or_default();
@@ -968,7 +1011,7 @@ fn unacked_list(ctx: &Ctx, filter: Option<&str>) -> Result<String> {
     let mut st = ctx.conn.prepare(
         "SELECT m.id, m.pair_id, m.kind, m.created_at, m.asks_for_changes FROM messages m JOIN pairs p ON p.id=m.pair_id
          WHERE m.to_client=?1 AND m.to_session=?2 AND m.state='received' AND m.body IS NOT NULL AND p.state='active'
-           AND NOT (m.asks_for_changes=1 AND m.rev<p.rev) AND (?3 IS NULL OR m.pair_id=?3)
+           AND p.deadline>unixepoch() AND NOT (m.asks_for_changes=1 AND m.rev<p.rev) AND (?3 IS NULL OR m.pair_id=?3)
          ORDER BY m.pair_id, m.created_at LIMIT 50",
     )?;
     let rows: Vec<(String, String, String, i64, bool)> = st
@@ -996,6 +1039,12 @@ fn unacked_list(ctx: &Ctx, filter: Option<&str>) -> Result<String> {
 }
 
 fn read(ctx: &Ctx, a: &Value) -> Result<String> {
+    // One write transaction, like inbox: the message, the pair's state, deadline and revision are
+    // read together, so a mode change, ack or disconnect is either fully before this or fully after.
+    in_tx(ctx.conn, || read_tx(ctx, a))
+}
+
+fn read_tx(ctx: &Ctx, a: &Value) -> Result<String> {
     let id = req(a, "message_id")?;
     let offset = a.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let row: Option<(String, Option<String>, bool, i64)> = ctx
@@ -1006,7 +1055,16 @@ fn read(ctx: &Ctx, a: &Value) -> Result<String> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? == 1, r.get(3)?)),
         )
         .optional()?;
-    let (pair_id, body, changes, rev) = row.ok_or_else(|| anyhow!("no received message {id} for this chat"))?;
+    let Some((pair_id, body, changes, rev)) = row else {
+        let state: Option<String> = ctx
+            .conn
+            .query_row("SELECT state FROM messages WHERE id=?1 AND to_client=?2 AND to_session=?3", params![id, ctx.me.client.as_str(), ctx.me.session], |r| r.get(0))
+            .optional()?;
+        if state.as_deref() == Some("superseded") {
+            bail!("message {id} was a change request that a mode or lead change withdrew; ask for a fresh one if it still applies");
+        }
+        bail!("no received message {id} for this chat");
+    };
     let (p, _) = live_pair(ctx, &pair_id)?;
     if changes && rev < p.rev {
         bail!("message {id} was a change request from revision {rev}; the user has since changed the mode or lead, so it was withdrawn");
@@ -1054,22 +1112,28 @@ pub fn describe_pair(conn: &Connection, p: &Pair, viewer: Option<(&str, &str)>) 
         Some(side) => p.other(side),
         None => (p.b_client.as_str(), p.b_session.as_str()),
     };
-    let live = matches!(p.state.as_str(), "active" | "paused");
     let stopped = stop_flag(&p.id);
+    let live = pair_open(p);
     let mut out = format!(
         "pair {} | {} | mode {} (rev {}) | {}\n  with {} chat \"{}\" ({})\n",
         p.id,
-        if stopped && live { "stopped (Terminal)".to_string() } else { p.state.clone() },
+        if stopped && matches!(p.state.as_str(), "active" | "paused") {
+            "stopped (Terminal)".to_string()
+        } else if !live && matches!(p.state.as_str(), "active" | "paused") {
+            "expired".to_string()
+        } else {
+            p.state.clone()
+        },
         p.mode,
         p.rev,
         if live { format!("ends {} ({} left)", hhmm(p.deadline), human_secs(p.deadline - t)) } else { "ended".into() },
         label(oc),
         other_title(conn, oc, os),
-        os
+        clean_text(os, 120)
     );
     out += &format!("  roles: {}\n", roles_text(&p.mode, p.lead.as_deref(), viewer.map(|v| v.0)));
     let (mp, op) = if p.a_client == oc { (&p.b_project, &p.a_project) } else { (&p.a_project, &p.b_project) };
-    out += &format!("  projects: {}{}\n", mp, if mp == op { String::new() } else { format!(" <-> {op}") });
+    out += &format!("  projects: {}{}\n", shown_path(mp), if mp == op { String::new() } else { format!(" <-> {}", shown_path(op)) });
     if live {
         let (me_side, other_side) = match my_side {
             Some(s) => (s, if s == "a" { "b" } else { "a" }),
@@ -1079,7 +1143,7 @@ pub fn describe_pair(conn: &Connection, p: &Pair, viewer: Option<(&str, &str)>) 
         out += &format!("  files: {}; {}\n", files_text(p, me_side, &me_who), files_text(p, other_side, label(p.client_of(other_side))));
         for (c, s) in [(p.a_client.as_str(), p.a_session.as_str()), (p.b_client.as_str(), p.b_session.as_str())] {
             if c == "claude" && identity::claude_session_current(conn, s) == Some(false) {
-                out += "  note: the Claude chat of this pair was cleared or switched to another conversation; it can't be reached until that conversation is resumed\n";
+                out += "  note: the Claude chat of this pair isn't confirmed as its conversation now (cleared, switched, or Claude's record can't be read); it gets nothing until that conversation is resumed\n";
             }
         }
     }
@@ -1120,6 +1184,9 @@ fn status(ctx: &Ctx, a: &Value) -> Result<String> {
 
 fn progress(ctx: &Ctx, a: &Value) -> Result<String> {
     let (p, side) = my_pair(ctx, req(a, "pair_id")?)?;
+    if !pair_open(&p) {
+        bail!("pair {} has ended; its progress notes and file lists are deleted", p.id);
+    }
     let other = if side == "a" { "b" } else { "a" };
     let who = label(p.client_of(other));
     let (note, at) = if side == "a" { (p.b_progress.clone(), p.b_progress_at) } else { (p.a_progress.clone(), p.a_progress_at) };
@@ -1147,17 +1214,24 @@ fn set_progress(ctx: &Ctx, a: &Value) -> Result<String> {
 
 fn tell_other(ctx: &Ctx, p: &Pair, side: &str, text: &str) -> Result<()> {
     let (c, s) = p.other(side);
-    enqueue_system(ctx, p, (c, s), text)
+    enqueue_system(ctx, p, (c, s), text, None)
 }
 
 fn pause(ctx: &Ctx, a: &Value) -> Result<String> {
-    let (p, side) = live_pair(ctx, req(a, "pair_id")?)?;
+    // Commit first, then tell the other chat: it never hears "paused" while the pair still delivers.
+    let p = in_tx(ctx.conn, || {
+        let (p, _) = live_pair(ctx, req(a, "pair_id")?)?;
+        if ctx.conn.execute("UPDATE pairs SET state='paused' WHERE id=?1 AND state='active'", params![p.id])? != 1 {
+            bail!("pair {} is no longer active", p.id);
+        }
+        db::event_tx(ctx.conn, Some(&p.id), "paused", ctx.me.client.as_str())?;
+        Ok(p)
+    })?;
     // A paused pair delivers nothing, so the other chat gets one content-free bridge notice.
+    let side = p.side(ctx.me.client.as_str(), &ctx.me.session).expect("member");
     let (oc, os) = p.other(side);
     let text = format!("[agent-bridge] Pair {} was paused from the {} chat. Nothing is delivered either way until it is resumed.", p.id, ctx.me.client.label());
     let _ = direct_notice(ctx.conn, oc, os, &text);
-    ctx.conn.execute("UPDATE pairs SET state='paused' WHERE id=?1 AND state='active'", params![p.id])?;
-    db::event(ctx.conn, Some(&p.id), "paused", ctx.me.client.as_str());
     Ok(format!("Pair {} paused. Its deadline ({}) keeps running.", p.id, hhmm(p.deadline)))
 }
 
@@ -1178,7 +1252,7 @@ fn resume(ctx: &Ctx, a: &Value) -> Result<String> {
             "UPDATE messages SET state='queued', attempts=0, next_attempt_at=?2, lease_owner=?3, lease_until=?4 WHERE pair_id=?1 AND state IN ('queued','notified','undelivered') AND body IS NOT NULL",
             params![p.id, now(), ctx.retrier.owner(), now() + 60],
         )?;
-        db::event(ctx.conn, Some(&p.id), "resumed", ctx.me.client.as_str());
+        db::event_tx(ctx.conn, Some(&p.id), "resumed", ctx.me.client.as_str())?;
         tell_other(ctx, &p, side, &format!("Pair {} was resumed from the {} chat. Mode {} (revision {}).", p.id, ctx.me.client.label(), p.mode, p.rev))?;
         Ok(format!("Pair {} resumed; {rearmed} pending message(s) re-sent. Ends {}.", p.id, hhmm(p.deadline)))
     })?;
@@ -1187,21 +1261,29 @@ fn resume(ctx: &Ctx, a: &Value) -> Result<String> {
 }
 
 fn disconnect(ctx: &Ctx, a: &Value) -> Result<String> {
-    let (p, side) = my_pair(ctx, req(a, "pair_id")?)?;
-    if !matches!(p.state.as_str(), "active" | "paused") {
-        bail!("pair {} has already ended ({})", p.id, p.state);
-    }
-    // One direct notice (no content) so the other chat knows; then end the pair and purge.
+    // End the pair and delete its content in one transaction, then send the content-free notice.
+    let p = in_tx(ctx.conn, || {
+        let (p, _) = my_pair(ctx, req(a, "pair_id")?)?;
+        let n = ctx.conn.execute(
+            "UPDATE pairs SET state='disconnected', ended_at=?2 WHERE id=?1 AND state IN ('active','paused')",
+            params![p.id, now()],
+        )?;
+        if n != 1 {
+            bail!("pair {} has already ended ({})", p.id, p.state);
+        }
+        db::purge_pair(ctx.conn, &p.id)?;
+        db::event_tx(ctx.conn, Some(&p.id), "disconnected", ctx.me.client.as_str())?;
+        Ok(p)
+    })?;
+    let side = p.side(ctx.me.client.as_str(), &ctx.me.session).expect("member");
     let (oc, os) = p.other(side);
     let text = format!("[agent-bridge] Pair {} was disconnected from the {} chat. Nothing more will arrive from it.", p.id, ctx.me.client.label());
     let _ = direct_notice(ctx.conn, oc, os, &text);
-    ctx.conn.execute("UPDATE pairs SET state='disconnected', ended_at=?2 WHERE id=?1", params![p.id, now()])?;
-    db::event(ctx.conn, Some(&p.id), "disconnected", ctx.me.client.as_str());
-    sweep(ctx.conn)?;
     Ok(format!("Pair {} disconnected; its queued content and file lists are deleted. Both chats stay as they are.", p.id))
 }
 
-/// A content-free notice straight to a chat, used only when a pair pauses or ends.
+/// A content-free notice straight to a chat, used only when a pair pauses or ends. Bounded: a stuck
+/// socket or `codex queue` gives up after 5 seconds.
 fn direct_notice(conn: &Connection, client: &str, session: &str, text: &str) -> Result<()> {
     if client == "claude" {
         if identity::claude_session_current(conn, session) == Some(false) {
@@ -1209,10 +1291,11 @@ fn direct_notice(conn: &Connection, client: &str, session: &str, text: &str) -> 
         }
         let sock = identity::claude_socket(conn, session)?.ok_or_else(|| anyhow!("no socket"))?;
         let mut st = std::os::unix::net::UnixStream::connect(sock)?;
+        st.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
         use std::io::Write;
         st.write_all((json!({"type": "user", "message": {"role": "user", "content": text}}).to_string() + "\n").as_bytes())?;
     } else {
-        std::process::Command::new(crate::deliver::codex_bin()).args(["queue", "--thread", session, "--message", text]).output()?;
+        crate::deliver::run_bounded(&crate::deliver::codex_bin(), &["queue", "--thread", session, "--message", text], 5)?;
     }
     Ok(())
 }
@@ -1230,7 +1313,7 @@ fn extend(ctx: &Ctx, a: &Value) -> Result<String> {
         }
         let deadline = p.deadline + (hours * 3600.0) as i64;
         ctx.conn.execute("UPDATE pairs SET deadline=?2 WHERE id=?1", params![p.id, deadline])?;
-        db::event(ctx.conn, Some(&p.id), "extended", &format!("+{hours}h by {} (user asked)", ctx.me.client.as_str()));
+        db::event_tx(ctx.conn, Some(&p.id), "extended", &format!("+{hours}h by {} (user asked)", ctx.me.client.as_str()))?;
         if p.state == "active" {
             tell_other(ctx, &p, side, &format!("The user extended pair {} by {hours} h; it now ends {}.", p.id, hhmm(deadline)))?;
         }
@@ -1312,7 +1395,57 @@ mod tests {
         assert_eq!(normalize_path(&format!("{}/./new.rs", dir.display())).unwrap(), dir.join("new.rs").to_string_lossy());
         assert!(normalize_path("relative/a.rs").is_err());
         assert!(normalize_path("").is_err());
+        assert!(normalize_path(&format!("{}/a\nb.rs", dir.display())).is_err(), "no control characters");
+        // A new file behind a symlink and `..`: the file system's meaning, not the spelling's.
+        std::fs::create_dir_all(dir.join("other/sub")).unwrap();
+        std::os::unix::fs::symlink(dir.join("other/sub"), dir.join("link")).unwrap();
+        let via_link = normalize_path(&format!("{}/link/../new.rs", dir.display())).unwrap();
+        assert_eq!(via_link, dir.join("other/new.rs").to_string_lossy(), "matches /other/new.rs");
+        assert_eq!(via_link, normalize_path(&format!("{}/other/new.rs", dir.display())).unwrap());
+        // Folders that don't exist yet are kept by name; `..` after them can't be resolved.
+        assert_eq!(normalize_path(&format!("{}/new-dir/x.rs", dir.display())).unwrap(), dir.join("new-dir/x.rs").to_string_lossy());
+        assert!(normalize_path(&format!("{}/new-dir/../x.rs", dir.display())).is_err());
+        // The resolved path is checked against the limit too (/tmp resolves to /private/tmp).
+        if std::fs::canonicalize("/tmp").is_ok_and(|c| c != Path::new("/tmp")) {
+            let long = format!("/tmp/{}", "x".repeat(MAX_PATH - 5));
+            assert_eq!(long.len(), MAX_PATH);
+            assert!(normalize_path(&long).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The deadline is checked against the clock when content is released, not only by the last
+    /// sweep: a pair whose deadline passed while a call waited is closed even if still marked active.
+    #[test]
+    fn deadline_checked_at_release() {
+        let tmp = std::env::temp_dir().join(format!("ab-deadline-{}", std::process::id()));
+        // SAFETY: the only test that reads AGENT_BRIDGE_HOME.
+        unsafe { std::env::set_var("AGENT_BRIDGE_HOME", &tmp) };
+        let conn = db::open().unwrap();
+        let past = now() - 5;
+        conn.execute(
+            "INSERT INTO pairs(id,a_client,a_session,a_project,b_client,b_session,b_project,mode,state,created_at,deadline,rev,a_files,a_files_at)
+             VALUES ('p-0000dead','claude','c1','/x','codex','x1','/x','collaborative','active',?1,?2,1,'[\"/x/a.rs\"]',?1)",
+            params![past - 100, past],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(id,pair_id,from_client,from_session,to_client,to_session,kind,body,body_len,state,created_at,rev)
+             VALUES ('m-1','p-0000dead','claude','c1','codex','x1','update','late',4,'queued',?1,1)",
+            params![past - 50],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM messages m JOIN pairs p ON p.id=m.pair_id WHERE {DELIVERABLE}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "nothing is deliverable once the deadline passed");
+        let p = get_pair(&conn, "p-0000dead").unwrap().unwrap();
+        assert_eq!(p.state, "active", "the sweep hasn't run");
+        assert!(!pair_open(&p));
+        let d = describe_pair(&conn, &p, Some(("claude", "c1"))).unwrap();
+        assert!(d.contains("expired") && !d.contains("a.rs"), "status hides the file list: {d}");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

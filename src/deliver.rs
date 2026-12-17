@@ -30,12 +30,38 @@ fn backoff(i: usize) -> i64 {
     if std::env::var_os("AGENT_BRIDGE_FAST_RETRY").is_some() { 1 } else { BACKOFF[i] }
 }
 
-pub fn notice_text(from_label: &str, from_title: &str, pair_id: &str) -> String {
-    let who = if from_title.is_empty() { from_label.to_string() } else { format!("{from_label} (\"{from_title}\")") };
+/// The wake-up text: fixed words, the sending app and the pair id only. Nothing from a chat title or
+/// a message gets in, because Claude receives this as a user-role message.
+pub fn notice_text(from_label: &str, pair_id: &str) -> String {
     format!(
-        "[agent-bridge] New message from {who} in pair {pair_id}. Call the agent-bridge `inbox` tool to read it. \
+        "[agent-bridge] New message from {from_label} in pair {pair_id}. Call the agent-bridge `inbox` tool to read it. \
          (This notice carries no content; the bridge checks the pairing before releasing the message.)"
     )
+}
+
+/// Run a command, giving up (and killing it) after `secs` seconds.
+pub fn run_bounded(cmd: &str, args: &[&str], secs: u64) -> Result<()> {
+    let mut child = Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()?;
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(st) = child.try_wait()? {
+            if st.success() {
+                return Ok(());
+            }
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                use std::io::Read;
+                let _ = e.read_to_string(&mut err);
+            }
+            bail!("{cmd} failed: {}", err.trim());
+        }
+        if std::time::Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{cmd} didn't finish within {secs} s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 pub fn codex_bin() -> String {
@@ -57,24 +83,21 @@ fn notify_claude(socket: &str, text: &str) -> Result<()> {
 }
 
 fn notify_codex(thread: &str, text: &str) -> Result<()> {
-    let out = Command::new(codex_bin()).args(["queue", "--thread", thread, "--message", text]).output()?;
-    if !out.status.success() {
-        bail!("codex queue failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
+    run_bounded(&codex_bin(), &["queue", "--thread", thread, "--message", text], 30)
 }
 
 /// Send one notice for a message. Checks stop, pause and expiry first.
 pub fn notify(conn: &Connection, msg_id: &str) -> Result<()> {
     sweep(conn)?;
-    let row: Option<(String, String, String, String, String)> = conn
+    type MsgRow = (String, String, String, String, String, bool, i64);
+    let row: Option<MsgRow> = conn
         .query_row(
-            "SELECT m.pair_id, m.to_client, m.to_session, m.from_client, m.state FROM messages m WHERE m.id=?1",
+            "SELECT m.pair_id, m.to_client, m.to_session, m.from_client, m.state, m.asks_for_changes, m.rev FROM messages m WHERE m.id=?1",
             params![msg_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? == 1, r.get(6)?)),
         )
         .optional()?;
-    let Some((pair_id, to_client, to_session, from_client, state)) = row else { bail!("message gone") };
+    let Some((pair_id, to_client, to_session, from_client, state, changes, rev)) = row else { bail!("message gone") };
     if state != "queued" {
         bail!("message is {state}");
     }
@@ -82,18 +105,10 @@ pub fn notify(conn: &Connection, msg_id: &str) -> Result<()> {
     if pair.state != "active" || stop_flag(&pair_id) || pair.deadline <= now() {
         bail!("pair is {}", if stop_flag(&pair_id) { "stopped" } else { &pair.state });
     }
-    let (from_label, from_title) = {
-        let title: String = conn
-            .query_row(
-                "SELECT title FROM sessions WHERE client=?1 AND session=(SELECT from_session FROM messages WHERE id=?2)",
-                params![from_client, msg_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_default();
-        (if from_client == "claude" { "Claude" } else { "Codex" }, title)
-    };
-    let text = notice_text(from_label, &from_title, &pair_id);
+    if changes && rev < pair.rev {
+        bail!("message was withdrawn by a mode or lead change");
+    }
+    let text = notice_text(if from_client == "claude" { "Claude" } else { "Codex" }, &pair_id);
     if to_client == "claude" {
         let sock = claude_socket(conn, &to_session)?.ok_or_else(|| anyhow!("no inbox socket known for that Claude chat"))?;
         // The socket belongs to a Claude process, not a conversation: after `/clear` it would wake a
@@ -166,8 +181,10 @@ impl Retrier {
         let t = now();
         let due: Vec<(String, i64)> = {
             let mut st = conn.prepare(
-                "SELECT id, attempts FROM messages WHERE state='queued' AND next_attempt_at<=?1
-                 AND (lease_owner=?2 OR lease_until IS NULL OR lease_until<?1)",
+                "SELECT m.id, m.attempts FROM messages m JOIN pairs p ON p.id=m.pair_id
+                 WHERE m.state='queued' AND m.next_attempt_at<=?1
+                   AND (m.lease_owner=?2 OR m.lease_until IS NULL OR m.lease_until<?1)
+                   AND NOT (m.asks_for_changes=1 AND m.rev<p.rev)",
             )?;
             st.query_map(params![t, self.owner], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
@@ -190,12 +207,14 @@ impl Retrier {
             }
             // One wake per chat and pair: if the recipient already has a wake outstanding for this
             // pair, this message joins it. Its `inbox` call returns every pending message at once.
+            // A mode or role change never joins: the other agent may be working under the old
+            // agreement, so each real change gets its own wake.
             let joined = conn.execute(
                 "UPDATE messages SET state='notified', next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL,
                    notified_at=(SELECT MAX(o.notified_at) FROM messages o WHERE o.pair_id=messages.pair_id
                      AND o.to_client=messages.to_client AND o.to_session=messages.to_session AND o.id<>messages.id
                      AND o.state='notified' AND o.body IS NOT NULL)
-                 WHERE id=?1 AND state='queued' AND EXISTS (
+                 WHERE id=?1 AND state='queued' AND COALESCE(trigger,'')<>'agreement' AND EXISTS (
                    SELECT 1 FROM messages o WHERE o.pair_id=messages.pair_id AND o.to_client=messages.to_client
                      AND o.to_session=messages.to_session AND o.id<>messages.id AND o.state='notified'
                      AND o.body IS NOT NULL AND o.notified_at>?2)",
@@ -219,18 +238,18 @@ impl Retrier {
                     // Handed off: the app now holds the wake. No timed re-send.
                     conn.execute(
                         "UPDATE messages SET state='notified', attempts=attempts+1, notified_at=?2,
-                         next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state='queued'",
-                        params![id, t],
+                         next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state='queued' AND lease_owner=?3",
+                        params![id, t, self.owner],
                     )?;
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     if msg.starts_with("pair is") || msg.starts_with("message") {
-                        conn.execute("UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1", params![id])?;
+                        conn.execute("UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND lease_owner=?2", params![id, self.owner])?;
                     } else {
                         conn.execute(
-                            "UPDATE messages SET attempts=attempts+1, next_attempt_at=?2, lease_until=?3 WHERE id=?1",
-                            params![id, next, next + 60],
+                            "UPDATE messages SET attempts=attempts+1, next_attempt_at=?2, lease_until=?3 WHERE id=?1 AND state='queued' AND lease_owner=?4",
+                            params![id, next, next + 60, self.owner],
                         )?;
                         db::event(conn, None, "notice_failed", &format!("{id}: {msg}"));
                     }
