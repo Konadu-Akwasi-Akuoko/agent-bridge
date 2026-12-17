@@ -39,35 +39,28 @@ pub fn notice_text(from_label: &str, pair_id: &str) -> String {
     )
 }
 
-/// Run a command, giving up (and killing it) after `secs` seconds. Its error output is read while it
-/// runs (the first 4 KB are kept), so a chatty command never blocks on a full pipe, and a process it
-/// leaves behind holding the pipe can't hold up the caller past the deadline.
+/// Run a command, giving up (and killing it) after `secs` seconds. Its error output goes to an
+/// unnamed temporary file, not a pipe: a chatty command never blocks, and a process it leaves behind
+/// holds nothing of the caller's. The first 4 KB are reported on failure.
 pub fn run_bounded(cmd: &str, args: &[&str], secs: u64) -> Result<()> {
-    let mut child = Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()?;
+    use std::io::{Read, Seek};
+    let path = std::env::temp_dir().join(format!("agent-bridge-{}-{}.err", std::process::id(), crate::util::hex_id("", 6)));
+    let mut errf = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?
+    };
+    let _ = std::fs::remove_file(&path); // gone from the folder; freed when the last holder closes it
+    let mut child = Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(errf.try_clone()?).spawn()?;
     let end = std::time::Instant::now() + Duration::from_secs(secs);
-    let (tx, rx) = std::sync::mpsc::channel();
-    if let Some(mut e) = child.stderr.take() {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let (mut kept, mut buf) = (Vec::new(), [0u8; 4096]);
-            while let Ok(n) = e.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let room = 4096usize.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-            }
-            let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
-        });
-    }
     loop {
         if let Some(st) = child.try_wait()? {
             if st.success() {
                 return Ok(());
             }
-            let left = end.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(200));
-            let err = rx.recv_timeout(left).unwrap_or_default();
-            bail!("{cmd} failed: {}", err.trim());
+            let mut kept = Vec::new();
+            errf.seek(std::io::SeekFrom::Start(0))?;
+            let _ = (&mut errf).take(4096).read_to_end(&mut kept);
+            bail!("{cmd} failed: {}", String::from_utf8_lossy(&kept).trim());
         }
         if std::time::Instant::now() >= end {
             let _ = child.kill();
@@ -203,7 +196,9 @@ impl Retrier {
             st.query_map(params![t, self.owner], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
         for (id, attempts) in due {
-            // Claim: only one process works on a message at a time.
+            // Claim: only one process works on a message at a time. The time is taken now, not at
+            // the start of the pass, so a lease that ran out meanwhile isn't taken over by mistake.
+            let t = now();
             let claimed = conn.execute(
                 "UPDATE messages SET lease_owner=?2, lease_until=?3 WHERE id=?1 AND state='queued' AND (lease_owner=?2 OR lease_until IS NULL OR lease_until<?4)",
                 params![id, self.owner, t + 60, t],
@@ -217,7 +212,8 @@ impl Retrier {
             if pair_state.as_deref() == Some("paused") {
                 // Paused: keep it queued, stop retrying; `resume` re-arms it.
                 conn.execute(
-                    "UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state='queued' AND lease_owner=?2",
+                    "UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state='queued' AND lease_owner=?2
+                       AND EXISTS (SELECT 1 FROM pairs p WHERE p.id=messages.pair_id AND p.state='paused')",
                     params![id, self.owner],
                 )?;
                 continue;
@@ -243,11 +239,13 @@ impl Retrier {
                 continue;
             }
             if attempts as usize >= BACKOFF.len() {
-                conn.execute(
+                if conn.execute(
                     "UPDATE messages SET state='undelivered', next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state='queued' AND lease_owner=?2",
                     params![id, self.owner],
-                )?;
-                db::event(conn, None, "undelivered", &id);
+                )? > 0
+                {
+                    db::event(conn, None, "undelivered", &id);
+                }
                 continue;
             }
             let result = notify(conn, &id);
@@ -300,6 +298,13 @@ mod tests {
         let t = Instant::now();
         assert!(run_bounded("/bin/sh", &["-c", "sleep 20 >&2 & exit 1"], 2).is_err());
         assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        // Nothing of the caller's stays open after such runs.
+        let fds = || std::fs::read_dir("/dev/fd").unwrap().count();
+        let before = fds();
+        for _ in 0..10 {
+            assert!(run_bounded("/bin/sh", &["-c", "sleep 20 >&2 & exit 1"], 2).is_err());
+        }
+        assert!(fds() <= before, "{} open before, {} after", before, fds());
         let t = Instant::now();
         assert!(run_bounded("/bin/sleep", &["20"], 1).unwrap_err().to_string().contains("within 1 s"));
         assert!(t.elapsed() < Duration::from_secs(3));
