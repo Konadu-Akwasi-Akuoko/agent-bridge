@@ -23,8 +23,12 @@ a = sys.argv[1:]
 if a == ["--version"]:
     print("2.1.999 (Claude Code)"); sys.exit(0)
 if a[:2] == ["mcp", "get"]:
-    if a[2] in reg: print(a[2] + ": " + " ".join(reg[a[2]])); sys.exit(0)
-    print("No MCP server found with name: " + a[2], file=sys.stderr); sys.exit(1)
+    if os.environ.get("FAKE_FAIL") == "claude-get": print("boom: claude get failed", file=sys.stderr); sys.exit(1)
+    if a[2] in reg:
+        cmd = reg[a[2]]
+        print(f"{a[2]}:\n  Scope: User config (available in all your projects)\n  Status: ok\n  Type: stdio\n  Command: {cmd[0]}\n  Args: {' '.join(cmd[1:])}\n  Environment:\n")
+        sys.exit(0)
+    print(f'No MCP server named "{a[2]}". Configured servers: ' + ", ".join(reg), file=sys.stderr); sys.exit(1)
 if a[:2] == ["mcp", "add"]:
     if os.environ.get("FAKE_FAIL") == "claude-add": print("boom: claude add failed", file=sys.stderr); sys.exit(1)
     assert a[2:4] == ["--scope", "user"], a
@@ -55,7 +59,15 @@ if a[:2] == ["mcp", "add"]:
     if f"[mcp_servers.{name}]" in toml: print("already exists", file=sys.stderr); sys.exit(1)
     toml += f"\n[mcp_servers.{name}]\ncommand = {json.dumps(cmd[0])}\nargs = {json.dumps(cmd[1:])}\n"
     open(path, "w").write(toml); sys.exit(0)
+if a[:2] == ["mcp", "get"]:
+    name = a[2]
+    m = re.search(r"\[mcp_servers\." + re.escape(name) + r"\]\ncommand = (.*)\nargs = (.*)\n", toml)
+    if not m: print(f"Error: No MCP server named '{name}' found.", file=sys.stderr); sys.exit(1)
+    assert a[3:] == ["--json"], a
+    print(json.dumps({"name": name, "enabled": True, "transport": {"type": "stdio", "command": json.loads(m.group(1)), "args": json.loads(m.group(2))}}))
+    sys.exit(0)
 if a[:2] == ["mcp", "remove"]:
+    if os.environ.get("FAKE_FAIL") == "codex-remove": print("boom: codex remove failed", file=sys.stderr); sys.exit(1)
     name = a[2]
     new = re.sub(r"\n?\[mcp_servers\." + re.escape(name) + r"\]\n(?:[^\[\n][^\n]*\n?)*", "\n", toml)
     if new == toml: print("No MCP server named " + name, file=sys.stderr); sys.exit(1)
@@ -77,14 +89,17 @@ ENV.update(HOME=HOME, CODEX_HOME=CODEX, AGENT_BRIDGE_HOME=DATA,
 INSTALLED = f"{HOME}/.local/bin/agent-bridge"
 
 failed = 0
+LAST = [""]
 def ok(cond, label):
     global failed
     print(("PASS " if cond else "FAIL ") + label)
+    if not cond: print("     last output: " + LAST[0].strip().replace("\n", "\n     "))
     if not cond:
         failed += 1
 
 def run(*args, env=None, binary=None):
     r = subprocess.run([binary or BIN, *args], env=dict(ENV, **(env or {})), capture_output=True, text=True, timeout=60)
+    LAST[0] = r.stdout + r.stderr
     return r.returncode, r.stdout + r.stderr
 
 def claude_reg():
@@ -112,7 +127,7 @@ code, out = run("doctor")
 ok(code == 0 and "FAIL" not in out, "doctor passes a fresh install")
 ok("NOT OBSERVED" in out and "PASS" in out, "doctor marks what it hasn't seen yet as NOT OBSERVED")
 code, out = run("doctor", "--live")
-ok(code != 0 and "FAIL" in out, "doctor --live fails until both apps have been seen")
+ok(code == 1 and "FAIL" in out, "doctor --live fails (exit 1) until both apps have been seen")
 
 # A Codex call with a threadId, then a Claude session start, are recorded for doctor.
 os.makedirs(f"{HOME}/.claude/sessions", exist_ok=True)
@@ -130,6 +145,10 @@ def mcp_session(client, calls, extra=None):
     out, _ = p.communicate("".join(json.dumps(l) + "\n" for l in lines), timeout=30)
     return out
 
+mcp_session("codex", [("whoami", {"threadId": "no-such-thread"}), ("whoami", {"thread_id": ""})])
+code, out = run("doctor")
+line = [l for l in out.splitlines() if "threadId" in l]
+ok(line and line[0].startswith("NOT OBSERVED"), "a call with an unknown thread id isn't counted as Codex working")
 mcp_session("codex", [("whoami", {"threadId": "codex-A"})])
 code, out = run("doctor")
 line = [l for l in out.splitlines() if "threadId" in l]
@@ -139,7 +158,18 @@ mcp_session("claude", [("whoami", None)], {"CLAUDE_CODE_SESSION_ID": "claude-1",
 code, out = run("doctor", "--live")
 ok(code == 0 and "FAIL" not in out, "doctor --live passes once both apps were seen")
 code, out = run("doctor", env={"CLAUDE_CODE_MESSAGING_SOCKET": f"{T}/no.sock"})
-ok(code != 0 and any(l.startswith("FAIL") and "inbox" in l for l in out.splitlines()), "doctor fails an unreachable Claude inbox in a Claude shell")
+ok(code == 1 and any(l.startswith("FAIL") and "inbox" in l for l in out.splitlines()), "doctor fails an unreachable Claude inbox in a Claude shell")
+
+# A registration under the name that isn't this installation is reported, never overwritten.
+reg = claude_reg(); good = reg["agent-bridge"]; reg["agent-bridge"] = ["/opt/elsewhere/agent-bridge", "mcp", "--client", "claude"]
+json.dump(reg, open(f"{HOME}/.fake-claude.json", "w"))
+code, out = run("doctor")
+ok(code == 1 and any(l.startswith("FAIL") and "registered differently" in l for l in out.splitlines()), "doctor fails a registration that points elsewhere")
+code, out = run("install")
+ok(code == 1 and "isn't this one" in out and claude_reg()["agent-bridge"][0] == "/opt/elsewhere/agent-bridge", "install refuses to overwrite it")
+reg["agent-bridge"] = good; json.dump(reg, open(f"{HOME}/.fake-claude.json", "w"))
+code, out = run("doctor", env={"FAKE_FAIL": "claude-get"})
+ok(code == 1 and "boom: claude get failed" in out, "a failing check is a FAIL, not a missing registration")
 
 # A failing step stops install with the app's own error, and a retry finishes the job.
 code, out = run("uninstall")
@@ -148,11 +178,26 @@ ok(not os.path.exists(INSTALLED) and os.path.exists(f"{DATA}/bridge.sqlite"), "u
 ok(others_intact(), "uninstall leaves unrelated registrations alone")
 code, out = run("uninstall")
 ok(code == 0 and "nothing removed" in out and others_intact(), "uninstalling twice is harmless")
+run("install")
+code, out = run("uninstall", env={"FAKE_FAIL": "codex-remove"})
+ok(code == 1 and "incomplete" in out and "boom: codex remove failed" in out, "a failed removal makes uninstall fail and says why")
+ok("[mcp_servers.agent-bridge]" in codex_toml(), "and the registration it couldn't remove is still there")
+code, out = run("uninstall")
+ok(code == 0 and "[mcp_servers.agent-bridge]" not in codex_toml(), "running uninstall again finishes it")
 code, out = run("install", env={"FAKE_FAIL": "codex-add"})
 ok(code != 0 and "boom: codex add failed" in out, "a failed Codex registration fails install and says why")
 ok("agent-bridge" in claude_reg() and others_intact(), "the step that worked stays, nothing else changed")
 code, out = run("install")
 ok(code == 0 and "[mcp_servers.agent-bridge]" in codex_toml() and "already registered" in out, "running install again completes it")
+
+# Purge refuses while a bridge process still has the database open.
+holder = subprocess.Popen([BIN, "mcp", "--client", "codex"], env=ENV, cwd=T, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+holder.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"); holder.stdin.flush()
+time.sleep(1)
+code, out = run("uninstall", "--purge")
+ok(code == 1 and "still have the database open" in out and os.path.exists(f"{DATA}/bridge.sqlite"), "purge refuses while a bridge process runs")
+holder.stdin.close(); holder.wait(timeout=10)
+run("install")
 
 # Purge deletes only the bridge's own files.
 open(f"{DATA}/sentinel.txt", "w").write("not the bridge's")
@@ -161,22 +206,69 @@ open(f"{DATA}/stop/ALL", "w").write("1")
 open(f"{DATA}/stop/notes.txt", "w").write("not a flag")
 code, out = run("uninstall", "--purge")
 left = sorted(os.listdir(DATA)) if os.path.isdir(DATA) else []
-ok(code == 0 and left == ["sentinel.txt", "stop"] and os.listdir(f"{DATA}/stop") == ["notes.txt"], f"purge keeps files it doesn't own ({left})")
+ok(code == 0 and left == [".agent-bridge", "sentinel.txt", "stop"] and os.listdir(f"{DATA}/stop") == ["notes.txt"], f"purge keeps files it doesn't own ({left})")
 ok(open(f"{DATA}/sentinel.txt").read() == "not the bridge's", "the unrelated file is untouched")
 ok(others_intact(), "purge leaves unrelated registrations alone")
 code, out = run("uninstall", "--purge")
 ok(code == 0 and os.path.exists(f"{DATA}/sentinel.txt"), "purging twice is harmless")
 
+# A stop folder swapped for a link is never followed.
+OUTSIDE = f"{T}/outside-stop"; os.makedirs(OUTSIDE); open(f"{OUTSIDE}/ALL", "w").write("someone else's")
+os.remove(f"{DATA}/stop/notes.txt"); os.rmdir(f"{DATA}/stop"); os.symlink(OUTSIDE, f"{DATA}/stop")
+run("install"); code, out = run("uninstall", "--purge")
+ok(os.path.exists(f"{OUTSIDE}/ALL") and os.path.islink(f"{DATA}/stop"), "purge doesn't follow a stop folder that is a link")
+os.remove(f"{DATA}/stop"); os.makedirs(f"{DATA}/stop"); open(f"{DATA}/stop/notes.txt", "w").write("x")
+
+# A v0.4.0 marker (written before the format line) still counts.
+open(f"{DATA}/.agent-bridge", "w").write("This folder belongs to agent-bridge. `agent-bridge uninstall --purge` deletes only its own files here.\n")
+code, out = run("doctor")
+ok("isn't agent-bridge's" not in out, "a marker written by v0.4.0 is still accepted")
+
 os.remove(f"{DATA}/sentinel.txt"); os.remove(f"{DATA}/stop/notes.txt")
 run("install"); run("uninstall", "--purge")
 ok(not os.path.exists(DATA), "purge removes the data folder when nothing else is in it")
 
-# A folder that isn't the bridge's is never purged.
+# A folder that isn't the bridge's is never claimed or purged.
+def snapshot(d):
+    out = {}
+    for root, dirs, files in os.walk(d):
+        for n in dirs + files:
+            p = os.path.join(root, n); st = os.lstat(p)
+            out[os.path.relpath(p, d)] = (stat.S_IMODE(st.st_mode), st.st_size, os.readlink(p) if os.path.islink(p) else None)
+    return out, stat.S_IMODE(os.stat(d).st_mode)
+def foreign_db(path):
+    f = sqlite3.connect(path); f.execute("CREATE TABLE notes (x TEXT)"); f.execute("INSERT INTO notes VALUES ('mine')"); f.commit(); f.close()
+
 STRANGER = f"{T}/stranger"
-os.makedirs(STRANGER)
+os.makedirs(STRANGER); os.chmod(STRANGER, 0o755)
 open(f"{STRANGER}/bridge.sqlite-wal", "w").write("someone else's")
+foreign_db(f"{STRANGER}/bridge.sqlite")
+before = snapshot(STRANGER)
+code, out = run("doctor", env={"AGENT_BRIDGE_HOME": STRANGER})
+ok(code == 1 and "isn't agent-bridge's data folder" in out and snapshot(STRANGER) == before, "doctor on a foreign folder changes nothing in it (no marker, same mode)")
 code, out = run("uninstall", "--purge", env={"AGENT_BRIDGE_HOME": STRANGER})
-ok(os.path.exists(f"{STRANGER}/bridge.sqlite-wal") and "not the bridge's" in out, "purge refuses a folder without the bridge's marker")
+ok(snapshot(STRANGER) == before and "not treated as the bridge's" in out, "purge leaves a folder without the marker alone")
+
+# A marker that is a link, or a marker beside someone else's database, authorizes nothing.
+REAL_MARKER = f"{T}/elsewhere/.agent-bridge"
+os.makedirs(os.path.dirname(REAL_MARKER)); open(REAL_MARKER, "w").write("agent-bridge-data 1\n")
+LINKED = f"{T}/linked"; os.makedirs(LINKED); foreign_db(f"{LINKED}/bridge.sqlite"); os.symlink(REAL_MARKER, f"{LINKED}/.agent-bridge")
+before = snapshot(LINKED)
+code, out = run("doctor", env={"AGENT_BRIDGE_HOME": LINKED})
+ok(code == 1 and snapshot(LINKED) == before, "doctor refuses a linked marker")
+code, out = run("uninstall", "--purge", env={"AGENT_BRIDGE_HOME": LINKED})
+ok(snapshot(LINKED) == before, "purge ignores a linked marker")
+MIXED = f"{T}/mixed"; os.makedirs(MIXED); foreign_db(f"{MIXED}/bridge.sqlite"); open(f"{MIXED}/.agent-bridge", "w").write("agent-bridge-data 1\n")
+before = snapshot(MIXED)
+code, out = run("uninstall", "--purge", env={"AGENT_BRIDGE_HOME": MIXED})
+ok(code == 1 and "not a bridge database" in out and snapshot(MIXED) == before, "purge refuses a marker beside a foreign database")
+code, out = run("doctor", env={"AGENT_BRIDGE_HOME": MIXED})
+ok(code == 1 and snapshot(MIXED) == before, "and doctor doesn't touch that database")
+
+# The data folder given as a link is refused.
+os.makedirs(f"{T}/real-data"); os.symlink(f"{T}/real-data", f"{T}/data-link")
+code, out = run("doctor", env={"AGENT_BRIDGE_HOME": f"{T}/data-link"})
+ok(code == 1 and "symbolic link" in out and os.listdir(f"{T}/real-data") == [], "a data folder that is a link is refused")
 ok(others_intact(), "unrelated registrations survive every step")
 
 if not failed:

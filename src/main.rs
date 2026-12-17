@@ -3,6 +3,7 @@ mod db;
 mod deliver;
 mod identity;
 mod mcp;
+mod purge;
 mod secrets;
 mod tools;
 mod util;
@@ -209,8 +210,51 @@ fn codex_cli() -> String {
     if Command::new("codex").arg("--version").output().is_ok() { "codex".to_string() } else { deliver::codex_bin() }
 }
 
-fn codex_registered() -> bool {
-    std::fs::read_to_string(util::codex_home().join("config.toml")).unwrap_or_default().contains("[mcp_servers.agent-bridge]")
+/// What an app has registered under the name agent-bridge.
+#[derive(Debug, PartialEq)]
+enum Reg {
+    Absent,
+    /// This installation: user scope (Claude), enabled (Codex), the installed binary, the right arguments.
+    Ours,
+    /// Something else under that name, described.
+    Other(String),
+}
+
+/// Claude Code's user-scope registration, from `claude mcp get agent-bridge`.
+fn claude_reg(bin: &str) -> Result<Reg> {
+    let (ok, out) = run(&claude_cli(), &["mcp", "get", "agent-bridge"])?;
+    if !ok {
+        if out.contains("No MCP server") {
+            return Ok(Reg::Absent);
+        }
+        bail!("`claude mcp get agent-bridge` failed: {}", out.lines().next().unwrap_or(""));
+    }
+    let field = |k: &str| out.lines().find_map(|l| l.trim().strip_prefix(k).map(|v| v.trim().to_string())).unwrap_or_default();
+    let (scope, cmd, args) = (field("Scope:"), field("Command:"), field("Args:"));
+    if scope.starts_with("User") && cmd == bin && args == "mcp --client claude" {
+        Ok(Reg::Ours)
+    } else {
+        Ok(Reg::Other(format!("scope {scope:?}, command {cmd:?}, args {args:?}")))
+    }
+}
+
+/// Codex's registration, from `codex mcp get agent-bridge --json`.
+fn codex_reg(bin: &str) -> Result<Reg> {
+    let (ok, out) = run(&codex_cli(), &["mcp", "get", "agent-bridge", "--json"])?;
+    if !ok {
+        if out.contains("No MCP server") {
+            return Ok(Reg::Absent);
+        }
+        bail!("`codex mcp get agent-bridge` failed: {}", out.lines().next().unwrap_or(""));
+    }
+    let v: serde_json::Value = serde_json::from_str(&out).with_context(|| format!("`codex mcp get --json` printed something unexpected: {}", out.lines().next().unwrap_or("")))?;
+    let t = &v["transport"];
+    let args: Vec<&str> = t["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    if v["enabled"].as_bool() == Some(true) && t["command"].as_str() == Some(bin) && args == ["mcp", "--client", "codex"] {
+        Ok(Reg::Ours)
+    } else {
+        Ok(Reg::Other(format!("enabled {}, command {}, args {:?}", v["enabled"], t["command"], args)))
+    }
 }
 
 #[derive(PartialEq)]
@@ -238,9 +282,17 @@ impl Report {
         };
         println!("{tag:<12} {what}: {}", detail.as_ref());
     }
+
+    fn reg(&mut self, what: &str, r: Result<Reg>, remove: &str) {
+        match r {
+            Ok(Reg::Ours) => self.line(Check::Pass, what, "registered, pointing at the installed binary"),
+            Ok(Reg::Absent) => self.line(Check::Fail, what, "missing; run `agent-bridge install`"),
+            Ok(Reg::Other(d)) => self.line(Check::Fail, what, format!("registered differently ({d}); run `{remove}`, then `agent-bridge install`")),
+            Err(e) => self.line(Check::Fail, what, format!("{e:#}")),
+        }
+    }
 }
 
-/// Seconds since an observation, for doctor.
 fn ago(at: i64) -> String {
     format!("last seen {} ago", util::human_secs((util::now() - at).max(60)))
 }
@@ -250,13 +302,15 @@ fn ago(at: i64) -> String {
 /// been seen in the last 24 hours. Exits 1 on any FAIL.
 fn doctor(live: bool) -> Result<()> {
     let mut r = Report { fails: 0 };
+    let version = concat!("agent-bridge ", env!("CARGO_PKG_VERSION"));
     let me = std::env::current_exe()?;
-    r.line(Check::Info, "binary", format!("{} (agent-bridge {})", me.display(), env!("CARGO_PKG_VERSION")));
+    r.line(Check::Info, "binary", format!("{} ({version})", me.display()));
     let inst = installed_bin();
-    match run(&inst.to_string_lossy(), &["--version"]) {
-        Ok((true, v)) if v.ends_with(env!("CARGO_PKG_VERSION")) => r.line(Check::Pass, "installed copy", format!("{} ({v})", inst.display())),
-        Ok((true, v)) => r.line(Check::Fail, "installed copy", format!("{} is {v}, this binary is {}; run `install` from the newer one", inst.display(), env!("CARGO_PKG_VERSION"))),
-        _ => r.line(Check::Fail, "installed copy", format!("{} is missing or doesn't run; run `agent-bridge install`", inst.display())),
+    let bin = inst.to_string_lossy().into_owned();
+    match run(&bin, &["--version"]) {
+        Ok((true, v)) if v == version => r.line(Check::Pass, "installed copy", format!("{bin} ({v})")),
+        Ok((true, v)) => r.line(Check::Fail, "installed copy", format!("{bin} is {v:?}, this binary is {version}; run `install` from the newer one")),
+        _ => r.line(Check::Fail, "installed copy", format!("{bin} is missing or doesn't run; run `agent-bridge install`")),
     }
     let conn = match db::open() {
         Ok(c) => {
@@ -275,47 +329,45 @@ fn doctor(live: bool) -> Result<()> {
         }
     };
     if let Some(conn) = &conn {
-        db::sweep(conn)?;
-        let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-        let pairs: i64 = conn.query_row("SELECT COUNT(*) FROM pairs WHERE state IN ('active','paused')", [], |r| r.get(0))?;
-        r.line(Check::Info, "state", format!("known chats {sessions}, live pairs {pairs}, emergency stop {}", if db::stop_all_active() { "ACTIVE" } else { "off" }));
+        let state = db::sweep(conn).and_then(|_| {
+            let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+            let pairs: i64 = conn.query_row("SELECT COUNT(*) FROM pairs WHERE state IN ('active','paused')", [], |r| r.get(0))?;
+            Ok(format!("known chats {sessions}, live pairs {pairs}, emergency stop {}", if db::stop_all_active() { "ACTIVE" } else { "off" }))
+        });
+        match state {
+            Ok(s) => r.line(Check::Info, "state", s),
+            Err(e) => r.line(Check::Fail, "database", format!("{e:#}")),
+        }
     }
-    match run(&claude_cli(), &["mcp", "get", "agent-bridge"]) {
-        Ok((true, _)) => r.line(Check::Pass, "Claude Code registration", "user scope"),
-        Ok((false, _)) => r.line(Check::Fail, "Claude Code registration", "missing; run `agent-bridge install`"),
-        Err(e) => r.line(Check::Fail, "Claude Code registration", format!("can't run {}: {e:#}", claude_cli())),
-    }
-    if codex_registered() {
-        r.line(Check::Pass, "Codex registration", util::codex_home().join("config.toml").display().to_string());
-    } else {
-        r.line(Check::Fail, "Codex registration", "missing; run `agent-bridge install`");
-    }
+    r.reg("Claude Code registration", claude_reg(&bin), "claude mcp remove agent-bridge");
+    r.reg("Codex registration", codex_reg(&bin), "codex mcp remove agent-bridge");
     let codex = deliver::codex_bin();
     match run(&codex, &["--version"]) {
         Ok((true, v)) => r.line(Check::Pass, "codex for delivery", format!("{codex} ({v})")),
         _ => r.line(Check::Fail, "codex for delivery", format!("{codex} doesn't run; install the ChatGPT app or put codex on PATH")),
     }
-    let has_state_db = std::fs::read_dir(util::codex_home())
-        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("state_")))
-        .unwrap_or(false);
-    match identity::codex_candidates() {
-        Ok(c) => r.line(Check::Pass, "Codex thread database", format!("{} chats visible", c.len())),
-        Err(_) if !has_state_db => r.line(Check::NotObserved, "Codex thread database", "not created yet; open Codex once"),
-        Err(e) => r.line(Check::Fail, "Codex thread database", format!("{e:#}")),
+    match (identity::codex_state_db(), identity::codex_candidates()) {
+        (None, _) => r.line(Check::NotObserved, "Codex thread database", "not created yet; open Codex once"),
+        (Some(_), Ok(c)) => r.line(Check::Pass, "Codex thread database", format!("{} chats visible", c.len())),
+        (Some(p), Err(e)) => r.line(Check::Fail, "Codex thread database", format!("{}: {e:#}", p.display())),
     }
-    let observed = |r: &mut Report, what: &str, key: &str, hint: &str| {
-        let at = conn.as_ref().and_then(|c| db::seen_at(c, key));
-        match at {
-            Some(t) if live && util::now() - t > 86400 => r.line(Check::Fail, what, format!("{}; --live wants one in the last 24 hours. {hint}", ago(t))),
-            Some(t) => r.line(Check::Pass, what, ago(t)),
-            None if live => r.line(Check::Fail, what, format!("never seen. {hint}")),
-            None => r.line(Check::NotObserved, what, hint),
+    let seen = |key: &str| -> Result<Option<i64>> {
+        match &conn {
+            Some(c) => db::seen_at(c, key),
+            None => Ok(None),
         }
     };
-    observed(&mut r, "Codex threadId on calls", "codex_thread_id", "Ask a Codex chat to run the agent-bridge whoami tool.");
-    observed(&mut r, "Claude Code sessions", "claude_session", "Start a Claude Code chat (new chats load the bridge).");
-    let claude_seen = conn.as_ref().and_then(|c| db::seen_at(c, "claude_session")).is_some();
-    let record_seen = conn.as_ref().and_then(|c| db::seen_at(c, "claude_record")).is_some();
+    let observed = |r: &mut Report, what: &str, key: &str, hint: &str| match seen(key) {
+        Err(e) => r.line(Check::Fail, what, format!("can't read the database: {e:#}")),
+        Ok(Some(t)) if live && util::now() - t > 86400 => r.line(Check::Fail, what, format!("{}; --live wants one in the last 24 hours. {hint}", ago(t))),
+        Ok(Some(t)) => r.line(Check::Pass, what, ago(t)),
+        Ok(None) if live => r.line(Check::Fail, what, format!("never seen. {hint}")),
+        Ok(None) => r.line(Check::NotObserved, what, hint),
+    };
+    observed(&mut r, "Codex calls with a threadId", "codex_thread_id", "Ask a Codex chat to run the agent-bridge whoami tool.");
+    observed(&mut r, "Claude Code chats", "claude_session", "Start a Claude Code chat (new chats load the bridge) and ask it to run whoami.");
+    let claude_seen = matches!(seen("claude_session"), Ok(Some(_)));
+    let record_seen = matches!(seen("claude_record"), Ok(Some(_)));
     if claude_seen && !record_seen {
         r.line(Check::Fail, "Claude session record (/clear check)", "Claude chats were seen, but none had a usable ~/.claude/sessions record, so /clear can't be detected. Disconnect pairs before /clear.");
     } else {
@@ -350,25 +402,33 @@ fn install() -> Result<()> {
     let bin = dst.to_string_lossy().into_owned();
     println!("binary: {bin}");
 
-    let (present, _) = run(&claude_cli(), &["mcp", "get", "agent-bridge"]).unwrap_or((false, String::new()));
-    if present {
-        println!("Claude Code: already registered (user scope)");
-    } else {
-        let (ok, out) = run(&claude_cli(), &["mcp", "add", "--scope", "user", "agent-bridge", "--", &bin, "mcp", "--client", "claude"])?;
-        if !ok {
-            bail!("claude mcp add failed: {out}");
+    match claude_reg(&bin)? {
+        Reg::Ours => println!("Claude Code: already registered (user scope)"),
+        Reg::Other(d) => bail!("Claude Code already has an agent-bridge registration that isn't this one ({d}). Remove it with `claude mcp remove agent-bridge`, then run install again."),
+        Reg::Absent => {
+            let (ok, out) = run(&claude_cli(), &["mcp", "add", "--scope", "user", "agent-bridge", "--", &bin, "mcp", "--client", "claude"])?;
+            if !ok {
+                bail!("claude mcp add failed: {out}");
+            }
+            if claude_reg(&bin)? != Reg::Ours {
+                bail!("claude mcp add reported success, but the registration doesn't match; check `claude mcp get agent-bridge`");
+            }
+            println!("Claude Code: registered at user scope");
         }
-        println!("Claude Code: registered at user scope");
     }
-
-    if codex_registered() {
-        println!("Codex: already registered");
-    } else {
-        let (ok, out) = run(&codex_cli(), &["mcp", "add", "agent-bridge", "--", &bin, "mcp", "--client", "codex"])?;
-        if !ok {
-            bail!("codex mcp add failed: {out}");
+    match codex_reg(&bin)? {
+        Reg::Ours => println!("Codex: already registered"),
+        Reg::Other(d) => bail!("Codex already has an agent-bridge registration that isn't this one ({d}). Remove it with `codex mcp remove agent-bridge`, then run install again."),
+        Reg::Absent => {
+            let (ok, out) = run(&codex_cli(), &["mcp", "add", "agent-bridge", "--", &bin, "mcp", "--client", "codex"])?;
+            if !ok {
+                bail!("codex mcp add failed: {out}");
+            }
+            if codex_reg(&bin)? != Reg::Ours {
+                bail!("codex mcp add reported success, but the registration doesn't match; check `codex mcp get agent-bridge`");
+            }
+            println!("Codex: registered");
         }
-        println!("Codex: registered");
     }
     db::open()?;
     println!("Done. New chats in both apps load the bridge; chats already open need a restart (or a new chat).");
@@ -376,80 +436,40 @@ fn install() -> Result<()> {
     Ok(())
 }
 
+/// Remove what install added. Every step runs; any step that couldn't be confirmed makes the command
+/// fail at the end, so a partial removal is never reported as done.
 fn uninstall(purge: bool) -> Result<()> {
-    let (ok, out) = run(&claude_cli(), &["mcp", "remove", "--scope", "user", "agent-bridge"]).unwrap_or((false, "claude not found".into()));
-    println!("Claude Code: {}", if ok { "registration removed".to_string() } else { format!("nothing removed ({})", out.lines().next().unwrap_or("")) });
-    let (ok, out) = run(&codex_cli(), &["mcp", "remove", "agent-bridge"]).unwrap_or((false, "codex not found".into()));
-    println!("Codex: {}", if ok { "registration removed".to_string() } else { format!("nothing removed ({})", out.lines().next().unwrap_or("")) });
-    if installed_bin().exists() {
-        std::fs::remove_file(installed_bin())?;
-        println!("removed {}", installed_bin().display());
+    let bin = installed_bin().to_string_lossy().into_owned();
+    let mut problems: Vec<String> = Vec::new();
+    let mut unregister = |app: &str, reg: &dyn Fn() -> Result<Reg>, remove: &dyn Fn() -> Result<(bool, String)>| match reg() {
+        Ok(Reg::Absent) => println!("{app}: not registered (nothing removed)"),
+        Ok(Reg::Other(d)) => {
+            println!("{app}: an agent-bridge registration that isn't this installation was left alone ({d})");
+            problems.push(format!("{app} still has a different agent-bridge registration"));
+        }
+        Ok(Reg::Ours) => match remove() {
+            Ok((true, _)) if matches!(reg(), Ok(Reg::Absent)) => println!("{app}: registration removed"),
+            Ok((_, out)) => problems.push(format!("{app}: removing the registration failed: {}", out.lines().next().unwrap_or(""))),
+            Err(e) => problems.push(format!("{app}: {e:#}")),
+        },
+        Err(e) => problems.push(format!("{app}: couldn't check the registration: {e:#}")),
+    };
+    unregister("Claude Code", &|| claude_reg(&bin), &|| run(&claude_cli(), &["mcp", "remove", "--scope", "user", "agent-bridge"]));
+    unregister("Codex", &|| codex_reg(&bin), &|| run(&codex_cli(), &["mcp", "remove", "agent-bridge"]));
+    match std::fs::remove_file(installed_bin()) {
+        Ok(()) => println!("removed {bin}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => problems.push(format!("couldn't remove {bin}: {e}")),
     }
     if purge {
-        purge_data()
+        if let Err(e) = purge::purge(&util::data_dir()) {
+            problems.push(format!("purge: {e:#}"));
+        }
     } else {
         println!("kept {} (use --purge to delete it)", util::data_dir().display());
-        Ok(())
     }
-}
-
-/// Whether a file is a bridge database: an SQLite file with the bridge's tables.
-fn is_bridge_db(path: &Path) -> bool {
-    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .and_then(|c| c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('pairs','messages','sessions')", [], |r| r.get::<_, i64>(0)))
-        .is_ok_and(|n| n == 3)
-}
-
-/// Delete the bridge's own files only: the database and its journal files, stop flags and the
-/// marker. Other files stay, and so does the folder if anything else is in it. A folder that has
-/// neither the marker nor a bridge database is not touched.
-fn purge_data() -> Result<()> {
-    let d = util::data_dir();
-    let meta = match std::fs::symlink_metadata(&d) {
-        Ok(m) => m,
-        Err(_) => {
-            println!("nothing to purge: {} doesn't exist", d.display());
-            return Ok(());
-        }
-    };
-    if !meta.is_dir() {
-        bail!("{} is not a plain folder; nothing was deleted", d.display());
-    }
-    if !d.join(db::MARKER).is_file() && !is_bridge_db(&d.join("bridge.sqlite")) {
-        // Already purged, or a folder the bridge never made: either way, nothing here is the bridge's.
-        println!("{} has no agent-bridge marker or database, so it is not the bridge's; nothing was deleted", d.display());
-        return Ok(());
-    }
-    let regular = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
-    let mut removed = 0;
-    for name in ["bridge.sqlite", "bridge.sqlite-wal", "bridge.sqlite-shm", "bridge.sqlite-journal"] {
-        let p = d.join(name);
-        if regular(&p) {
-            std::fs::remove_file(&p)?;
-            removed += 1;
-        }
-    }
-    let stop = d.join("stop");
-    if std::fs::symlink_metadata(&stop).is_ok_and(|m| m.is_dir()) {
-        for e in std::fs::read_dir(&stop)?.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if (name == "ALL" || db::valid_pair_id(&name)) && regular(&e.path()) {
-                std::fs::remove_file(e.path())?;
-                removed += 1;
-            }
-        }
-        let _ = std::fs::remove_dir(&stop); // only if empty
-    }
-    if regular(&d.join(db::MARKER)) {
-        std::fs::remove_file(d.join(db::MARKER))?;
-        removed += 1;
-    }
-    match std::fs::remove_dir(&d) {
-        Ok(()) => println!("deleted {} ({removed} bridge files)", d.display()),
-        Err(_) => {
-            let left: Vec<String> = std::fs::read_dir(&d)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-            println!("deleted {removed} bridge files; kept {} because it holds other files: {}", d.display(), left.join(", "));
-        }
+    if !problems.is_empty() {
+        bail!("uninstall is incomplete:\n- {}", problems.join("\n- "));
     }
     Ok(())
 }

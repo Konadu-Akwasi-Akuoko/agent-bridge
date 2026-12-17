@@ -228,7 +228,7 @@ pub struct Candidate {
 
 // ---------- Codex ----------
 
-fn codex_state_db() -> Option<PathBuf> {
+pub fn codex_state_db() -> Option<PathBuf> {
     let dir = codex_home();
     let mut best: Option<(u32, PathBuf)> = None;
     for e in std::fs::read_dir(&dir).ok()?.flatten() {

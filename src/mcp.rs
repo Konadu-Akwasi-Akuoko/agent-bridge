@@ -24,7 +24,8 @@ pub fn serve(client: Client) -> Result<()> {
         identity::restore_verified(&conn, &mut me)?;
         identity::register(&conn, &me)?;
         db::mark_seen(&conn, "claude_session");
-        if me.verified {
+        // Only a record read now counts, not a confirmation restored from an earlier process.
+        if me.host_check == identity::HostCheck::Same {
             db::mark_seen(&conn, "claude_record");
         }
         rearm_pending_for(&conn, &me.session, retrier.owner())?;
@@ -68,9 +69,6 @@ pub fn serve(client: Client) -> Result<()> {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let meta = params.get("_meta");
-                if client == Client::Codex && meta.and_then(|m| m.get("threadId")).and_then(Value::as_str).is_some() {
-                    db::mark_seen(&conn, "codex_thread_id");
-                }
                 if client == Client::Codex && !logged_meta {
                     // Diagnostics only: which identity keys the host sends (never values or content).
                     let keys: Vec<String> = meta.and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
@@ -88,6 +86,7 @@ pub fn serve(client: Client) -> Result<()> {
                             rearm_pending_for(&conn, &me.session, retrier.owner())?;
                             retrier.kick();
                         }
+                        db::mark_seen(&conn, "claude_session");
                         if me.host_check == identity::HostCheck::Same {
                             db::mark_seen(&conn, "claude_record");
                         }
@@ -99,7 +98,14 @@ pub fn serve(client: Client) -> Result<()> {
                             Ok(me.clone())
                         }
                     }
-                    Client::Codex => identity::codex_caller(meta),
+                    Client::Codex => {
+                        let c = identity::codex_caller(meta);
+                        // Seen only when the thread id resolved to a real Codex thread.
+                        if c.is_ok() {
+                            db::mark_seen(&conn, "codex_thread_id");
+                        }
+                        c
+                    }
                 };
                 let result = caller.and_then(|me| tools::call(&Ctx { conn: &conn, retrier: &retrier, me: &me }, name, &args));
                 Ok(match result {
