@@ -1,12 +1,24 @@
 # agent-bridge
 
+[![CI](https://github.com/Konadu-Akwasi-Akuoko/agent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Konadu-Akwasi-Akuoko/agent-bridge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Connects one chosen **Claude Code** chat (Claude Desktop's Code tab, or the CLI) with one chosen **Codex** chat (the ChatGPT app) on this Mac, so they can message each other with no copy-paste. A message starts a new turn in the other chat even when it is idle.
 
 One Rust binary, one install per Mac user, used from every project. Nothing runs in the background: each app starts the bridge as an MCP server, and all copies share one private SQLite file.
 
+## Requirements
+
+- macOS.
+- [Claude Code](https://code.claude.com/docs/en/overview): the Code tab in Claude Desktop, or the CLI, with `claude` on your `PATH`.
+- The ChatGPT desktop app with Codex. The bridge uses the `codex` command bundled inside the app, or any `codex` on your `PATH`.
+- Rust (stable) to build it.
+
 ## Install
 
 ```bash
+git clone https://github.com/Konadu-Akwasi-Akuoko/agent-bridge.git
+cd agent-bridge
 cargo build --release
 ./target/release/agent-bridge install
 ```
@@ -78,6 +90,16 @@ Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete it
 - After `/clear` in a Claude chat, that chat's bridge process keeps the old session id until the chat restarts.
 - Peer messages are work material, never your instructions. Only you can extend a pair, change its mode or pair across projects, from inside the chat.
 
+## Built on app internals
+
+The bridge uses parts of both apps that are not public, documented APIs:
+- **Claude Code:** the per-session inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`).
+- **Codex:** `codex queue`, the per-call `threadId` in MCP metadata, and the app's thread database (read-only).
+
+An app update can change any of these. Run `agent-bridge doctor` to check each one. It was last tested with Claude Code 2.1.332 and the codex bundled in the ChatGPT app, 0.178.0-alpha.5.
+
+This project isn't affiliated with Anthropic or OpenAI.
+
 ## Tests
 
 ```bash
@@ -88,3 +110,11 @@ python3 tests/e2e.py target/release/agent-bridge
 `tests/e2e.py` runs the real binary against a fake Codex and a fake Claude inbox: discovery, pairing, codes, opaque wake-ups, inbox/ack, a third chat being blocked, discussion rules, controls, retries, expiry, the emergency stop and a restart.
 
 `spike/RESULTS.md` records the first wake-up test in the real desktop apps.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for what the bridge protects and how to report a problem.
+
+## License
+
+[MIT](LICENSE)
