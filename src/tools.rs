@@ -734,6 +734,7 @@ fn send_tx(ctx: &Ctx, a: &Value) -> Result<String> {
         }
         "update" => {
             trigger = None;
+            discussion = None;
         }
         "request" => {
             if let Some(d) = &discussion {
@@ -772,7 +773,8 @@ fn send_tx(ctx: &Ctx, a: &Value) -> Result<String> {
                 .optional()?;
             let d = d.ok_or_else(|| anyhow!("no message {r} to this chat in pair {}", p.id))?;
             reply_to = Some(r.to_string());
-            discussion = d.or(discussion);
+            // A reply belongs to the discussion of the message it answers, never one the caller names.
+            discussion = d;
         }
         other => bail!("unknown kind {other:?} (summary|request|reply|update)"),
     }
@@ -967,7 +969,7 @@ fn inbox_tx(ctx: &Ctx, a: &Value) -> Result<String> {
             "SELECT m.id, m.pair_id, m.discussion_id, m.from_client, m.kind, m.trigger, m.reply_to, m.body, m.created_at, m.asks_for_changes
              FROM messages m JOIN pairs p ON p.id=m.pair_id
              WHERE m.to_client=?1 AND m.to_session=?2 AND {DELIVERABLE} AND (?3 IS NULL OR m.pair_id=?3)
-             ORDER BY m.created_at LIMIT 20"
+             ORDER BY m.created_at, m.rowid LIMIT 20"
         ))?;
         st.query_map(params![me.0, me.1, filter], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get::<_, i64>(9)? == 1))
@@ -1011,7 +1013,7 @@ fn inbox_tx(ctx: &Ctx, a: &Value) -> Result<String> {
                 label(from),
                 trigger.as_ref().map(|t| format!(" ({t})")).unwrap_or_default(),
                 if *changes { " | asks for changes" } else { "" },
-                disc.as_ref().map(|d| format!(" | discussion {d}")).unwrap_or_default(),
+                disc.as_ref().map(|d| format!(" | discussion {}", clean_text(d, 40))).unwrap_or_default(),
                 reply_to.as_ref().map(|r| format!(" | reply to {r}")).unwrap_or_default(),
                 hhmm(*created)
             );
@@ -1045,7 +1047,7 @@ fn unacked_list(ctx: &Ctx, filter: Option<&str>) -> Result<String> {
         "SELECT m.id, m.pair_id, m.kind, m.created_at, m.asks_for_changes FROM messages m JOIN pairs p ON p.id=m.pair_id
          WHERE m.to_client=?1 AND m.to_session=?2 AND m.state='received' AND m.body IS NOT NULL AND p.state='active'
            AND p.deadline>unixepoch() AND NOT (m.asks_for_changes=1 AND m.rev<p.rev) AND (?3 IS NULL OR m.pair_id=?3)
-         ORDER BY m.pair_id, m.created_at LIMIT 50",
+         ORDER BY m.pair_id, m.created_at, m.rowid LIMIT 50",
     )?;
     let rows: Vec<(String, String, String, i64, bool)> = st
         .query_map(params![me.0, me.1, filter], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)? == 1)))?
