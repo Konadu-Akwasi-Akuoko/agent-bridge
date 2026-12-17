@@ -104,7 +104,7 @@ Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete it
   - Bodies that look like API keys, tokens or private keys are refused.
   - Files are shared by absolute path.
 - **Data:** `~/Library/Application Support/agent-bridge/` (folder 0700, database WAL with `synchronous=FULL`). Upgrades add columns inside one write transaction, so several bridge processes can start on an older database at once.
-- **Mixed versions:** chats that were open before an upgrade keep running the older bridge. When the other chat may still be served by a bridge from before modes (0.3.0 or older), a new pair starts in discussion mode and the bridge says which app to restart; editing modes are refused until then. For Codex that means any older bridge process the ChatGPT app still runs, since any of them can serve a thread: quit and reopen the app. Existing pairs never change mode by themselves.
+- **Mixed versions:** chats that were open before an upgrade keep running the older bridge. When the other chat may still be served by a bridge from before modes (0.3.0 or older), a new pair starts in discussion mode and the bridge says which app to restart; editing modes are refused until then. For Codex that means any older bridge process the ChatGPT app still runs, since any of them can serve a thread: quit and reopen the app. If the bridge can't list those processes (`lsof` or `ps` fails), it assumes an old one and stays in discussion. Existing pairs never change mode by themselves.
 - **Wake-up text** is fixed: the sending app and the pair id. Chat titles and folder names never go into a wake, and wherever the bridge shows them they are kept to one line.
 
 ## Limits
