@@ -456,6 +456,18 @@ txt = drain(codex, "codex-A")
 ok("you lead" in txt.split("The user changed pair")[-1], "the last agreement in the inbox is the latest")
 claude.call("set_mode", {"pair_id": pair, "lead": "claude", "user_words": "Claude leads"})
 drain(codex, "codex-A")
+# Agreement notices made in the same second come out in the order they were made, whatever their state.
+ts, rv = int(time.time()), c.execute("SELECT rev FROM pairs WHERE id=?", (pair,)).fetchone()[0]
+for mid, st, body in (("m-0000000000a1", "queued", "AGREEMENT-OLDER"), ("m-0000000000a0", "notified", "AGREEMENT-NEWER")):
+    c.execute("INSERT INTO messages(id,pair_id,from_client,from_session,to_client,to_session,kind,trigger,body,body_len,state,created_at,rev) "
+              "VALUES (?,?,'claude','claude-1','codex','codex-A','system','agreement',?,?,?,?,?)", (mid, pair, body, len(body), st, ts, rv))
+c.commit()
+txt = drain(codex, "codex-A")
+ok(txt.find("AGREEMENT-OLDER") < txt.find("AGREEMENT-NEWER") and "AGREEMENT-OLDER" in txt, "same-second notices keep their order")
+# Discussion ids come from the bridge: an update carries none, a reply takes its message's.
+err, txt = claude.call("send", {"pair_id": pair, "kind": "update", "discussion_id": "d-made-up\nline", "text": "update with a made-up discussion"})
+ok(not err and c.execute("SELECT discussion_id FROM messages WHERE body='update with a made-up discussion'").fetchone() == (None,), "an update's discussion id is dropped")
+drain(codex, "codex-A")
 
 # File lists: advisory, normalized, atomic, stale after 30 minutes, cleared on a mode change.
 claude.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "both work again"})
