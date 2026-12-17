@@ -153,10 +153,13 @@ fn proc_info(pids: &[i64]) -> Option<Vec<(i64, i64, String)>> {
     if pids.is_empty() {
         return Some(Vec::new());
     }
-    let list = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+    // This process is always asked for too: if `ps` doesn't list it, the listing can't be trusted.
+    // A pid it doesn't list otherwise has exited.
+    let me = std::process::id() as i64;
+    let list = pids.iter().chain(std::iter::once(&me)).map(|p| p.to_string()).collect::<Vec<_>>().join(",");
     let out = std::process::Command::new("/bin/ps").args(["-o", "pid=,etime=,command=", "-p", &list]).output().ok()?;
     let t = now();
-    String::from_utf8_lossy(&out.stdout)
+    let rows: Vec<(i64, i64, String)> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
@@ -165,7 +168,11 @@ fn proc_info(pids: &[i64]) -> Option<Vec<(i64, i64, String)>> {
             let age = parse_etime(it.next()?)?;
             Some((pid, t - age, it.collect::<Vec<_>>().join(" ")))
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    if !rows.iter().any(|r| r.0 == me) {
+        return None;
+    }
+    Some(rows.into_iter().filter(|r| r.0 != me).collect())
 }
 
 /// Whether a command line is a bridge MCP server for `client` (`--client codex` or `--client=codex`).
@@ -218,8 +225,9 @@ pub fn endpoint_is_old(conn: &Connection, client: &str, session: &str) -> Result
         .into_iter()
         .collect();
     if client == "codex" {
-        let Ok(out) = std::process::Command::new("/usr/sbin/lsof").args(["-t", "--"]).arg(db_path()).output() else {
-            return Ok(true);
+        let out = match std::process::Command::new("/usr/sbin/lsof").args(["-t", "--"]).arg(db_path()).output() {
+            Ok(o) if o.status.success() => o,
+            _ => return Ok(true),
         };
         let listed: Option<Vec<i64>> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim().parse().ok()).collect();
         // This process holds the database, so a working listing always includes it.
@@ -422,6 +430,18 @@ pub fn all_pairs(conn: &Connection, live_only: bool) -> Result<Vec<Pair>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_listing() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        gone.wait().unwrap();
+        let rows = proc_info(&[child.id() as i64, gone.id() as i64]).expect("ps works");
+        assert_eq!(rows.len(), 1, "the exited pid is left out: {rows:?}");
+        assert!(rows[0].2.contains("sleep") && (now() - rows[0].1) < 10);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     #[test]
     fn bridge_command_lines() {
