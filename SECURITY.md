@@ -12,7 +12,17 @@ agent-bridge runs on one Mac, for one macOS user. It assumes that user's own pro
 
 - **One chat reading or controlling another chat's pair.** Every call is checked against the caller's identity, which the host app supplies: the session id for Claude Code, the per-call `threadId` for Codex. Ids that an agent types in are never trusted.
 - **Message content leaking.** Wake-up notices carry no content. Content is deleted when it is acknowledged, and when a pair is disconnected, stopped or expires. The event log never stores message text. The data folder is readable only by its owner (0700 folder, 0600 files).
-- **A peer agent acting as the user.** Peer messages are labelled as work material. Extending a pair, changing its mode and pairing across projects need the user's own words in that chat.
+- **A peer agent acting as the user.** Peer messages are labelled as work material. Extending a pair, changing its mode or roles, and pairing across projects need the user's own words in that chat.
+- **A cleared Claude chat reaching its earlier conversation's pairs.** After `/clear`, the bridge follows Claude's own per-process session record, so the new conversation can't read or control the earlier one's pairs, and no notice goes to its socket.
+- **Stale change requests.** A mode or lead change withdraws every change request from the earlier revision, including ones read but not acknowledged.
 - **Leaking credentials by accident.** Text that looks like an API key, token or private key is refused.
+
+## Trust boundary
+
+- **Pairing grants no authority.** In every mode, each agent works only within the task and permissions its own user already gave it. A collaborative or lead/reviewer pair lets the agents coordinate; it doesn't let one agent widen what the other may do.
+- **Only the user changes modes or roles,** in either chat. A peer message can't.
+- **`user_words` is the agent's declaration.** The bridge can't verify that the quoted words came from the user: it records the agent's claim and refuses calls without one. The app's own permission prompts remain the real control.
+- **`asks_for_changes` is declared by the sender.** A message that asks for changes without setting it isn't withdrawn on a mode change. Agents are told to recheck the current mode and revision before acting on anything.
+- **Roles and file lists are advisory.** Nothing locks a file.
 
 It does not protect against other software running as the same macOS user, which can read the user's files anyway.

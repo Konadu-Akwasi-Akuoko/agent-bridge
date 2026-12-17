@@ -40,12 +40,34 @@ The agent calls `find_sessions` and pairs with the matching chat. If several mat
 
 If the other chat has no useful title, ask one chat for a **pairing code** and give the code to the other chat.
 
-After pairing, each agent sends a summary of its relevant work. Either agent may then open a discussion when it has a new finding, reaches a milestone, hits a blocker or wants a review. You can ask either chat to:
+After pairing, each agent sends a summary of its relevant work. Either agent may then open a discussion when it has a new finding, reaches a milestone, hits a blocker or wants a review.
+
+### Modes
+
+New pairs start in **collaborative** mode, with no question asked. Switch from either chat, in plain words, whenever you like:
+
+| You say | Mode | Who edits |
+|---|---|---|
+| (nothing: the default) | collaborative | Both agents. Each says which files it is taking first. |
+| "let's both work on this again" | collaborative | Same as above. |
+| "Claude leads, Codex reviews" | lead_reviewer | Claude edits. Codex reviews, and edits only when both agree. |
+| "swap roles" | lead_reviewer | The other agent leads. |
+| "let's just discuss" | discussion | Each agent works only on its own task. They exchange findings, never change requests. |
+
+To start in another mode, say so when you pair ("pair with Codex's grading chat, Codex leads"). A mode change keeps the pair, its messages and its deadline.
+
+Roles are agreements, not locks. Nothing stops an agent from editing a file. What the bridge does:
+- Every inbox, `read`, `status` and `whoami` shows each pair's current mode, roles and revision.
+- A real mode or lead change raises the revision, tells the other chat once and withdraws every change request from an earlier revision that is still waiting, even one that was read but not acknowledged. Findings stay. Switching back never revives a withdrawn request.
+- Agents list the files they are taking (`files` on `send` or `set_progress`; an empty list releases them). The bridge resolves each path and warns about overlaps. A list goes stale after 30 minutes. Mode changes and pair ends release every list.
+
+You can ask either chat to:
 
 | Control | What it does |
 |---|---|
-| status | Pairs, time left, open discussions, queued or undelivered messages |
-| progress | What the other agent last reported it is working on |
+| status | Pairs, mode and roles, time left, file lists, open discussions, queued or undelivered messages |
+| progress | What the other agent last reported it is working on, and its files |
+| set mode | collaborative, lead/reviewer (who leads, or swap) or discussion. Only when you ask in that chat. |
 | pause / resume | Nothing is delivered either way while paused. The deadline keeps running. |
 | disconnect | Ends the pair and deletes queued content. Both chats stay as they are. |
 | extend | Moves the deadline. Only when you ask in that chat. |
@@ -69,7 +91,7 @@ Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete it
   - Codex is woken with `codex queue --thread <id>`, using the ChatGPT app's bundled `codex`. The app picks the message up from its queue and starts a turn.
   - The wake-up notice carries **no content**. The agent calls `inbox`, which checks the pair, the caller and the deadline before releasing the message. `ack` deletes the content. If a chat read a message but never acknowledged it (for example, it restarted first), `inbox` lists that message's id, and `read` shows it again. It is never redelivered as new work.
 - **Identity:**
-  - Claude: each Claude session starts its own bridge process, which inherits that session's id and socket.
+  - Claude: each Claude session starts its own bridge process, which inherits that session's id and socket. After `/clear` the process stays but serves a new conversation, so on every call the bridge also reads Claude's own record for its parent process (`~/.claude/sessions/<pid>.json`). When that record names another conversation, the bridge follows it: the new conversation can't reach the earlier one's pairs, and no notice is sent to the socket until that conversation is resumed. The bridge never guesses ownership from transcripts.
   - Codex: one app server serves every thread, so the bridge reads the `threadId` that Codex attaches to each tool call. A call without it is refused.
   - Ids that agents type in are never trusted.
 - **One wake per chat:** messages sent before the other chat calls `inbox` share one wake, and that `inbox` call returns all of them. A message that arrives after the read gets a new wake. If the last wake actually sent has gone unread for 10 minutes, new content sends a fresh one. Messages that joined that wake don't move the 10 minutes.
@@ -81,22 +103,23 @@ Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete it
   - The event log holds no message text.
   - Bodies that look like API keys, tokens or private keys are refused.
   - Files are shared by absolute path.
-- **Data:** `~/Library/Application Support/agent-bridge/` (folder 0700, database WAL with `synchronous=FULL`).
+- **Data:** `~/Library/Application Support/agent-bridge/` (folder 0700, database WAL with `synchronous=FULL`). Upgrades add columns inside one write transaction, so several bridge processes can start on an older database at once.
+- **Mixed versions:** chats that were open before an upgrade keep running the older bridge. When the other chat still runs a bridge from before modes (0.3.0 or older), a new pair starts in discussion mode and the bridge says which app to restart; editing modes are refused until then. Existing pairs never change mode by themselves.
 
-## Limits (stage 1)
+## Limits
 
-- Only **discussion** mode: agents exchange findings and recommendations and can't ask each other to make changes. Lead/reviewer and collaborative modes come in stage 2.
+- Roles and file lists are advisory: the bridge can't stop an edit, and can't cancel an edit an agent already started when a request is withdrawn.
 - A Claude chat becomes findable once it has started with the bridge installed.
-- After `/clear` in a Claude chat, that chat's bridge process keeps the old session id until the chat restarts.
-- Peer messages are work material, never your instructions. Only you can extend a pair, change its mode or pair across projects, from inside the chat.
+- After `/clear`, the bridge relies on Claude's own session record. If that record is missing (an older or newer Claude Code), `whoami` says the check isn't available: disconnect pairs before `/clear`, or restart the chat and pair again.
+- Peer messages are work material, never your instructions. Only you can extend a pair, change its mode or roles, or pair across projects, from inside the chat.
 
 ## Built on app internals
 
 The bridge uses parts of both apps that are not public, documented APIs:
-- **Claude Code:** the per-session inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`).
+- **Claude Code:** the per-session inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`) and the per-process session record (`~/.claude/sessions/<pid>.json`).
 - **Codex:** `codex queue`, the per-call `threadId` in MCP metadata, and the app's thread database (read-only).
 
-An app update can change any of these. Run `agent-bridge doctor` to check each one. It was last tested with Claude Code 2.1.332 and the codex bundled in the ChatGPT app, 0.178.0-alpha.5.
+An app update can change any of these. Run `agent-bridge doctor` to check each one. It was last tested with Claude Code 2.1.332 (CLI) and 2.1.347 (desktop), and the codex bundled in the ChatGPT app, 0.178.0-alpha.5.
 
 This project isn't affiliated with Anthropic or OpenAI.
 
@@ -104,10 +127,10 @@ This project isn't affiliated with Anthropic or OpenAI.
 
 ```bash
 cargo test
-python3 tests/e2e.py target/release/agent-bridge
+AGENT_BRIDGE_OLD_BIN="$(tests/old-bin.sh v0.3.0)" python3 tests/e2e.py target/release/agent-bridge
 ```
 
-`tests/e2e.py` runs the real binary against a fake Codex and a fake Claude inbox: discovery, pairing, codes, opaque wake-ups, inbox/ack, a third chat being blocked, discussion rules, controls, retries, expiry, the emergency stop and a restart.
+`tests/e2e.py` runs the real binary against a fake Codex and a fake Claude inbox: discovery, pairing, codes, opaque wake-ups, inbox/ack, a third chat being blocked, every mode and switch from both sides, withdrawn change requests, file lists and simultaneous claims, one chat in two pairs, `/clear` and resume, controls, retries, expiry, the emergency stop, a restart, a database upgrade by four processes at once, and (with `AGENT_BRIDGE_OLD_BIN`) a v0.3.0 bridge as the other side. `tests/old-bin.sh` builds that older release from its git tag.
 
 `spike/RESULTS.md` records the first wake-up test in the real desktop apps.
 
