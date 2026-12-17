@@ -10,10 +10,11 @@ Method:
 - Processes: one bridge process per Claude chat, plus one per Codex app server (the fake runs one).
 - Idle CPU: `ps -o time=` (CPU time used) read at the start and end of an idle window; CPU % is the
   difference over the window's length. Memory is `ps -o rss=` at the end of the window.
-- Wake latency: from `send` returning in the Claude chat to the fake `codex queue` call being
-  recorded, then the Codex `inbox` round trip. The fake codex is a shell script, so its start-up
-  time is included.
-- Cycles: 50 pairs made and disconnected in a row; memory sampled every 0.1 s for the peak.
+- Delivery: the clock starts just before `send` in the Claude chat. Wake: until the fake
+  `codex queue` call for that chat's thread is recorded (the fake codex is a shell script, so its
+  start-up time is included). Arrival: until that chat's `inbox` returns the probe's own text.
+- Cycles: 50 pairs made and disconnected in a row, alternating which app pairs and which
+  disconnects, with one message each way per pair; memory sampled every 0.1 s for the peak.
 """
 import json, os, socket, sqlite3, statistics, subprocess, sys, tempfile, threading, time
 
@@ -115,22 +116,33 @@ def drain(thread):
     codex.call("ack", {"message_ids": ids}, thread=thread)
 for i in range(1, len(pairs) + 1):
     drain(f"codex-{i}")  # the pairing announcements, so each probe gets its own wake
-wake, read = [], []
+wake, arrive, read = [], [], []
+def calls():
+    return open(CALLS).read().splitlines() if os.path.exists(CALLS) else []
 for k in range(20):
-    before = open(CALLS).read().count("\n") if os.path.exists(CALLS) else 0
-    chats[0].call("send", {"pair_id": pairs[0], "kind": "update", "text": f"latency probe {k}"})
+    text = f"latency probe {k}"
+    before = len(calls())
     t0 = time.perf_counter()
-    while (open(CALLS).read().count("\n") if os.path.exists(CALLS) else 0) == before:
+    chats[0].call("send", {"pair_id": pairs[0], "kind": "update", "text": text})
+    while not any("--thread codex-1" in l for l in calls()[before:]):
         if time.perf_counter() - t0 > 5:
-            raise RuntimeError("no wake within 5 s")
+            raise RuntimeError("no wake for codex-1 within 5 s")
         time.sleep(0.001)
     wake.append(time.perf_counter() - t0)
-    t1 = time.perf_counter()
-    codex.call("inbox", {}, thread="codex-1")
-    read.append(time.perf_counter() - t1)
+    while True:
+        t1 = time.perf_counter()
+        txt = codex.call("inbox", {}, thread="codex-1")
+        if text in txt:
+            read.append(time.perf_counter() - t1)
+            break
+        if time.perf_counter() - t0 > 5:
+            raise RuntimeError("probe never arrived in the inbox")
+    arrive.append(time.perf_counter() - t0)
     drain("codex-1")
 
-# 50 pair/disconnect cycles between a fresh Claude chat and one Codex thread.
+# 50 pair/disconnect cycles between a fresh Claude chat and one Codex thread. Odd cycles are paired
+# from Codex and disconnected from Claude, even ones the other way, and each pair carries one
+# message each way, so both processes do the work.
 cyc = claude(9)
 watch = [cyc.p.pid, codex.p.pid]
 start = sample(watch)
@@ -145,9 +157,17 @@ th = threading.Thread(target=peaks); th.start()
 t0 = time.time()
 rounds = []
 for _ in range(2):
-    for _ in range(50):
-        pid = cyc.call("pair", {"session": "codex-9"}).split()[1]
-        cyc.call("disconnect", {"pair_id": pid})
+    for k in range(50):
+        if k % 2:
+            pid = codex.call("pair", {"session": "claude-9"}, thread="codex-9").split()[1]
+        else:
+            pid = cyc.call("pair", {"session": "codex-9"}).split()[1]
+        cyc.call("send", {"pair_id": pid, "kind": "update", "text": f"cycle {k} from Claude"})
+        codex.call("send", {"pair_id": pid, "kind": "update", "text": f"cycle {k} from Codex"}, thread="codex-9")
+        if k % 2:
+            cyc.call("disconnect", {"pair_id": pid})
+        else:
+            codex.call("disconnect", {"pair_id": pid}, thread="codex-9")
     time.sleep(1)
     rounds.append(sample(watch))
 took = time.time() - t0
@@ -162,10 +182,11 @@ print(f"Idle window {IDLE} s per row. CPU from `ps -o time=` before and after; m
 print("| Setup | Bridge processes | CPU, busiest process | CPU, all | Memory, largest | Memory, all |")
 print("|---|---:|---:|---:|---:|---:|")
 print("\n".join(rows))
-print(f"\nWake latency over 20 messages (send returns -> codex queue recorded, fake codex included): median {ms(statistics.median(wake))}, max {ms(max(wake))}.")
-print(f"Codex `inbox` round trip: median {ms(statistics.median(read))}, max {ms(max(read))}.")
+print(f"\nOver 20 messages, timed from just before `send`: wake (codex queue for the chat's thread, fake codex included) median {ms(statistics.median(wake))}, max {ms(max(wake))}; "
+      f"arrival (the chat's inbox shows the message) median {ms(statistics.median(arrive))}, max {ms(max(arrive))}.")
+print(f"Codex `inbox` call that returned the message: median {ms(statistics.median(read))}, max {ms(max(read))}.")
 mb = lambda s, p: f"{s[p][0] / 1024:.1f}"
-print(f"\nTwo rounds of 50 pair/disconnect cycles in {took:.1f} s. Memory (start -> after 50 -> after 100, peak):")
+print(f"\nTwo rounds of 50 pair/disconnect cycles (alternating sides, one message each way) in {took:.1f} s. Memory (start -> after 50 -> after 100, peak):")
 print(f"Claude process {mb(start, cyc.p.pid)} -> {mb(rounds[0], cyc.p.pid)} -> {mb(rounds[1], cyc.p.pid)} MB, peak {peak[cyc.p.pid] / 1024:.1f} MB; "
       f"Codex process {mb(start, codex.p.pid)} -> {mb(rounds[0], codex.p.pid)} -> {mb(rounds[1], codex.p.pid)} MB, peak {peak[codex.p.pid] / 1024:.1f} MB.")
 
