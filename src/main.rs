@@ -37,8 +37,12 @@ enum Cmd {
         #[arg(long)]
         clear: bool,
     },
-    /// Check the installation and both apps' integration points.
-    Doctor,
+    /// Check the installation and both apps' integration points (PASS, FAIL, NOT OBSERVED).
+    Doctor {
+        /// Also require both apps to have been seen in the last 24 hours.
+        #[arg(long)]
+        live: bool,
+    },
     /// Copy this binary to ~/.local/bin and register it with Claude Code and Codex (user scope).
     Install,
     /// Remove the registrations and the installed binary.
@@ -55,7 +59,7 @@ fn main() {
         Cmd::Mcp { client } => identity::Client::parse(&client).and_then(mcp::serve),
         Cmd::Status => status(),
         Cmd::Stop { pair, clear } => stop(pair, clear),
-        Cmd::Doctor => doctor(),
+        Cmd::Doctor { live } => doctor(live),
         Cmd::Install => install(),
         Cmd::Uninstall { purge } => uninstall(purge),
     };
@@ -191,36 +195,145 @@ fn installed_bin() -> PathBuf {
     util::home().join(".local/bin/agent-bridge")
 }
 
+/// The `claude` command used for registration. AGENT_BRIDGE_CLAUDE_BIN overrides it (tests).
+fn claude_cli() -> String {
+    std::env::var("AGENT_BRIDGE_CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string())
+}
+
+/// The `codex` command used for registration: AGENT_BRIDGE_CODEX_BIN (tests), else `codex` on PATH,
+/// else the one inside the ChatGPT app.
 fn codex_cli() -> String {
+    if let Ok(p) = std::env::var("AGENT_BRIDGE_CODEX_BIN") {
+        return p;
+    }
     if Command::new("codex").arg("--version").output().is_ok() { "codex".to_string() } else { deliver::codex_bin() }
 }
 
-fn doctor() -> Result<()> {
-    println!("binary: {}", std::env::current_exe()?.display());
-    println!("installed copy: {} ({})", installed_bin().display(), if installed_bin().exists() { "present" } else { "missing" });
-    println!("data: {}", util::data_dir().display());
-    let conn = db::open()?;
-    db::sweep(&conn)?;
-    let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-    let live: i64 = conn.query_row("SELECT COUNT(*) FROM pairs WHERE state IN ('active','paused')", [], |r| r.get(0))?;
-    println!("known chats: {sessions}, live pairs: {live}, emergency stop: {}", if db::stop_all_active() { "ACTIVE" } else { "off" });
+fn codex_registered() -> bool {
+    std::fs::read_to_string(util::codex_home().join("config.toml")).unwrap_or_default().contains("[mcp_servers.agent-bridge]")
+}
+
+#[derive(PartialEq)]
+enum Check {
+    Pass,
+    Fail,
+    NotObserved,
+    Info,
+}
+
+struct Report {
+    fails: usize,
+}
+
+impl Report {
+    fn line(&mut self, c: Check, what: &str, detail: impl AsRef<str>) {
+        let tag = match c {
+            Check::Pass => "PASS",
+            Check::Fail => {
+                self.fails += 1;
+                "FAIL"
+            }
+            Check::NotObserved => "NOT OBSERVED",
+            Check::Info => "INFO",
+        };
+        println!("{tag:<12} {what}: {}", detail.as_ref());
+    }
+}
+
+/// Seconds since an observation, for doctor.
+fn ago(at: i64) -> String {
+    format!("last seen {} ago", util::human_secs((util::now() - at).max(60)))
+}
+
+/// Check the installation (PASS / FAIL), and what the bridge has seen of both apps (PASS, or NOT
+/// OBSERVED when nothing ran yet, which is not a failure). `--live` also requires both apps to have
+/// been seen in the last 24 hours. Exits 1 on any FAIL.
+fn doctor(live: bool) -> Result<()> {
+    let mut r = Report { fails: 0 };
+    let me = std::env::current_exe()?;
+    r.line(Check::Info, "binary", format!("{} (agent-bridge {})", me.display(), env!("CARGO_PKG_VERSION")));
+    let inst = installed_bin();
+    match run(&inst.to_string_lossy(), &["--version"]) {
+        Ok((true, v)) if v.ends_with(env!("CARGO_PKG_VERSION")) => r.line(Check::Pass, "installed copy", format!("{} ({v})", inst.display())),
+        Ok((true, v)) => r.line(Check::Fail, "installed copy", format!("{} is {v}, this binary is {}; run `install` from the newer one", inst.display(), env!("CARGO_PKG_VERSION"))),
+        _ => r.line(Check::Fail, "installed copy", format!("{} is missing or doesn't run; run `agent-bridge install`", inst.display())),
+    }
+    let conn = match db::open() {
+        Ok(c) => {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(util::data_dir()).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+            if mode == 0o700 {
+                r.line(Check::Pass, "data folder", util::data_dir().display().to_string());
+            } else {
+                r.line(Check::Fail, "data folder", format!("{} has mode {mode:o}, expected 700", util::data_dir().display()));
+            }
+            Some(c)
+        }
+        Err(e) => {
+            r.line(Check::Fail, "data folder", format!("{e:#}"));
+            None
+        }
+    };
+    if let Some(conn) = &conn {
+        db::sweep(conn)?;
+        let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        let pairs: i64 = conn.query_row("SELECT COUNT(*) FROM pairs WHERE state IN ('active','paused')", [], |r| r.get(0))?;
+        r.line(Check::Info, "state", format!("known chats {sessions}, live pairs {pairs}, emergency stop {}", if db::stop_all_active() { "ACTIVE" } else { "off" }));
+    }
+    match run(&claude_cli(), &["mcp", "get", "agent-bridge"]) {
+        Ok((true, _)) => r.line(Check::Pass, "Claude Code registration", "user scope"),
+        Ok((false, _)) => r.line(Check::Fail, "Claude Code registration", "missing; run `agent-bridge install`"),
+        Err(e) => r.line(Check::Fail, "Claude Code registration", format!("can't run {}: {e:#}", claude_cli())),
+    }
+    if codex_registered() {
+        r.line(Check::Pass, "Codex registration", util::codex_home().join("config.toml").display().to_string());
+    } else {
+        r.line(Check::Fail, "Codex registration", "missing; run `agent-bridge install`");
+    }
     let codex = deliver::codex_bin();
-    let v = run(&codex, &["--version"]).map(|r| r.1).unwrap_or_else(|e| format!("not runnable: {e}"));
-    println!("codex for delivery: {codex} ({v})");
+    match run(&codex, &["--version"]) {
+        Ok((true, v)) => r.line(Check::Pass, "codex for delivery", format!("{codex} ({v})")),
+        _ => r.line(Check::Fail, "codex for delivery", format!("{codex} doesn't run; install the ChatGPT app or put codex on PATH")),
+    }
+    let has_state_db = std::fs::read_dir(util::codex_home())
+        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("state_")))
+        .unwrap_or(false);
     match identity::codex_candidates() {
-        Ok(c) => println!("Codex chats visible: {}", c.len()),
-        Err(e) => println!("Codex chats: unavailable ({e:#})"),
+        Ok(c) => r.line(Check::Pass, "Codex thread database", format!("{} chats visible", c.len())),
+        Err(_) if !has_state_db => r.line(Check::NotObserved, "Codex thread database", "not created yet; open Codex once"),
+        Err(e) => r.line(Check::Fail, "Codex thread database", format!("{e:#}")),
+    }
+    let observed = |r: &mut Report, what: &str, key: &str, hint: &str| {
+        let at = conn.as_ref().and_then(|c| db::seen_at(c, key));
+        match at {
+            Some(t) if live && util::now() - t > 86400 => r.line(Check::Fail, what, format!("{}; --live wants one in the last 24 hours. {hint}", ago(t))),
+            Some(t) => r.line(Check::Pass, what, ago(t)),
+            None if live => r.line(Check::Fail, what, format!("never seen. {hint}")),
+            None => r.line(Check::NotObserved, what, hint),
+        }
+    };
+    observed(&mut r, "Codex threadId on calls", "codex_thread_id", "Ask a Codex chat to run the agent-bridge whoami tool.");
+    observed(&mut r, "Claude Code sessions", "claude_session", "Start a Claude Code chat (new chats load the bridge).");
+    let claude_seen = conn.as_ref().and_then(|c| db::seen_at(c, "claude_session")).is_some();
+    let record_seen = conn.as_ref().and_then(|c| db::seen_at(c, "claude_record")).is_some();
+    if claude_seen && !record_seen {
+        r.line(Check::Fail, "Claude session record (/clear check)", "Claude chats were seen, but none had a usable ~/.claude/sessions record, so /clear can't be detected. Disconnect pairs before /clear.");
+    } else {
+        observed(&mut r, "Claude session record (/clear check)", "claude_record", "Start a Claude Code chat.");
     }
     let keys: Option<String> = conn
-        .query_row("SELECT detail FROM events WHERE kind='codex_meta_keys' ORDER BY at DESC LIMIT 1", [], |r| r.get(0))
-        .ok();
-    println!("Codex call metadata keys last seen: {}", keys.unwrap_or_else(|| "(no Codex call yet)".into()));
-    let (ok, _) = run("claude", &["mcp", "get", "agent-bridge"]).unwrap_or((false, String::new()));
-    println!("Claude Code registration: {}", if ok { "present" } else { "missing" });
-    let toml = std::fs::read_to_string(util::codex_home().join("config.toml")).unwrap_or_default();
-    println!("Codex registration: {}", if toml.contains("[mcp_servers.agent-bridge]") { "present" } else { "missing" });
-    if let Ok(sock) = std::env::var("CLAUDE_CODE_MESSAGING_SOCKET") {
-        println!("this shell's Claude inbox: {sock} ({})", if identity::socket_alive(&sock) { "reachable" } else { "not reachable" });
+        .as_ref()
+        .and_then(|c| c.query_row("SELECT detail FROM events WHERE kind='codex_meta_keys' ORDER BY at DESC LIMIT 1", [], |r| r.get(0)).ok());
+    if let Some(k) = keys {
+        r.line(Check::Info, "Codex call metadata keys", k);
+    }
+    match std::env::var("CLAUDE_CODE_MESSAGING_SOCKET") {
+        Ok(sock) if identity::socket_alive(&sock) => r.line(Check::Pass, "this shell's Claude inbox", format!("{sock} reachable")),
+        Ok(sock) => r.line(Check::Fail, "this shell's Claude inbox", format!("{sock} not reachable")),
+        Err(_) => r.line(Check::NotObserved, "this shell's Claude inbox", "not run from a Claude Code session"),
+    }
+    if r.fails > 0 {
+        bail!("{} check(s) failed", r.fails);
     }
     Ok(())
 }
@@ -237,19 +350,18 @@ fn install() -> Result<()> {
     let bin = dst.to_string_lossy().into_owned();
     println!("binary: {bin}");
 
-    let (present, _) = run("claude", &["mcp", "get", "agent-bridge"]).unwrap_or((false, String::new()));
+    let (present, _) = run(&claude_cli(), &["mcp", "get", "agent-bridge"]).unwrap_or((false, String::new()));
     if present {
         println!("Claude Code: already registered (user scope)");
     } else {
-        let (ok, out) = run("claude", &["mcp", "add", "--scope", "user", "agent-bridge", "--", &bin, "mcp", "--client", "claude"])?;
+        let (ok, out) = run(&claude_cli(), &["mcp", "add", "--scope", "user", "agent-bridge", "--", &bin, "mcp", "--client", "claude"])?;
         if !ok {
             bail!("claude mcp add failed: {out}");
         }
         println!("Claude Code: registered at user scope");
     }
 
-    let toml = std::fs::read_to_string(util::codex_home().join("config.toml")).unwrap_or_default();
-    if toml.contains("[mcp_servers.agent-bridge]") {
+    if codex_registered() {
         println!("Codex: already registered");
     } else {
         let (ok, out) = run(&codex_cli(), &["mcp", "add", "agent-bridge", "--", &bin, "mcp", "--client", "codex"])?;
@@ -265,22 +377,79 @@ fn install() -> Result<()> {
 }
 
 fn uninstall(purge: bool) -> Result<()> {
-    let (ok, out) = run("claude", &["mcp", "remove", "--scope", "user", "agent-bridge"])?;
+    let (ok, out) = run(&claude_cli(), &["mcp", "remove", "--scope", "user", "agent-bridge"]).unwrap_or((false, "claude not found".into()));
     println!("Claude Code: {}", if ok { "registration removed".to_string() } else { format!("nothing removed ({})", out.lines().next().unwrap_or("")) });
-    let (ok, out) = run(&codex_cli(), &["mcp", "remove", "agent-bridge"])?;
+    let (ok, out) = run(&codex_cli(), &["mcp", "remove", "agent-bridge"]).unwrap_or((false, "codex not found".into()));
     println!("Codex: {}", if ok { "registration removed".to_string() } else { format!("nothing removed ({})", out.lines().next().unwrap_or("")) });
     if installed_bin().exists() {
         std::fs::remove_file(installed_bin())?;
         println!("removed {}", installed_bin().display());
     }
     if purge {
-        let d = util::data_dir();
-        if d.exists() {
-            std::fs::remove_dir_all(&d)?;
-            println!("deleted {}", d.display());
-        }
+        purge_data()
     } else {
         println!("kept {} (use --purge to delete it)", util::data_dir().display());
+        Ok(())
+    }
+}
+
+/// Whether a file is a bridge database: an SQLite file with the bridge's tables.
+fn is_bridge_db(path: &Path) -> bool {
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('pairs','messages','sessions')", [], |r| r.get::<_, i64>(0)))
+        .is_ok_and(|n| n == 3)
+}
+
+/// Delete the bridge's own files only: the database and its journal files, stop flags and the
+/// marker. Other files stay, and so does the folder if anything else is in it. A folder that has
+/// neither the marker nor a bridge database is not touched.
+fn purge_data() -> Result<()> {
+    let d = util::data_dir();
+    let meta = match std::fs::symlink_metadata(&d) {
+        Ok(m) => m,
+        Err(_) => {
+            println!("nothing to purge: {} doesn't exist", d.display());
+            return Ok(());
+        }
+    };
+    if !meta.is_dir() {
+        bail!("{} is not a plain folder; nothing was deleted", d.display());
+    }
+    if !d.join(db::MARKER).is_file() && !is_bridge_db(&d.join("bridge.sqlite")) {
+        // Already purged, or a folder the bridge never made: either way, nothing here is the bridge's.
+        println!("{} has no agent-bridge marker or database, so it is not the bridge's; nothing was deleted", d.display());
+        return Ok(());
+    }
+    let regular = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+    let mut removed = 0;
+    for name in ["bridge.sqlite", "bridge.sqlite-wal", "bridge.sqlite-shm", "bridge.sqlite-journal"] {
+        let p = d.join(name);
+        if regular(&p) {
+            std::fs::remove_file(&p)?;
+            removed += 1;
+        }
+    }
+    let stop = d.join("stop");
+    if std::fs::symlink_metadata(&stop).is_ok_and(|m| m.is_dir()) {
+        for e in std::fs::read_dir(&stop)?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if (name == "ALL" || db::valid_pair_id(&name)) && regular(&e.path()) {
+                std::fs::remove_file(e.path())?;
+                removed += 1;
+            }
+        }
+        let _ = std::fs::remove_dir(&stop); // only if empty
+    }
+    if regular(&d.join(db::MARKER)) {
+        std::fs::remove_file(d.join(db::MARKER))?;
+        removed += 1;
+    }
+    match std::fs::remove_dir(&d) {
+        Ok(()) => println!("deleted {} ({removed} bridge files)", d.display()),
+        Err(_) => {
+            let left: Vec<String> = std::fs::read_dir(&d)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            println!("deleted {removed} bridge files; kept {} because it holds other files: {}", d.display(), left.join(", "));
+        }
     }
     Ok(())
 }
