@@ -23,6 +23,10 @@ pub fn serve(client: Client) -> Result<()> {
         // Before registering, which records this host for the session.
         identity::restore_verified(&conn, &mut me)?;
         identity::register(&conn, &me)?;
+        db::mark_seen(&conn, "claude_session");
+        if me.verified {
+            db::mark_seen(&conn, "claude_record");
+        }
         rearm_pending_for(&conn, &me.session, retrier.owner())?;
         retrier.kick();
         Some(me)
@@ -64,6 +68,9 @@ pub fn serve(client: Client) -> Result<()> {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let meta = params.get("_meta");
+                if client == Client::Codex && meta.and_then(|m| m.get("threadId")).and_then(Value::as_str).is_some() {
+                    db::mark_seen(&conn, "codex_thread_id");
+                }
                 if client == Client::Codex && !logged_meta {
                     // Diagnostics only: which identity keys the host sends (never values or content).
                     let keys: Vec<String> = meta.and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
@@ -80,6 +87,9 @@ pub fn serve(client: Client) -> Result<()> {
                             identity::register(&conn, me)?;
                             rearm_pending_for(&conn, &me.session, retrier.owner())?;
                             retrier.kick();
+                        }
+                        if me.host_check == identity::HostCheck::Same {
+                            db::mark_seen(&conn, "claude_record");
                         }
                         if me.identity_lost() && name != "whoami" {
                             Err(anyhow::anyhow!(

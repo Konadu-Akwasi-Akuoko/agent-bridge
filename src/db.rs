@@ -37,6 +37,7 @@ CREATE INDEX IF NOT EXISTS messages_to ON messages(to_client, to_session, state)
 CREATE INDEX IF NOT EXISTS messages_due ON messages(state, next_attempt_at);
 CREATE TABLE IF NOT EXISTS events (at INTEGER NOT NULL, pair_id TEXT, kind TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS procs (pid INTEGER PRIMARY KEY, client TEXT NOT NULL, level INTEGER NOT NULL, version TEXT NOT NULL, started_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS seen (what TEXT PRIMARY KEY, at INTEGER NOT NULL);
 "#;
 
 /// Columns added after v0.3.0. Added in place, so a database from an older bridge keeps every pair,
@@ -57,7 +58,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("codes", "mode", "TEXT"),
     ("codes", "lead", "TEXT"),
 ];
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// What this bridge process understands. 2: modes, revisions and file lists. Processes from before
 /// it (v0.3.0 and older) never write a row in `procs`, so they count as level 1.
@@ -71,14 +72,26 @@ pub fn stop_dir() -> PathBuf {
     data_dir().join("stop")
 }
 
+/// A file that marks the data folder as the bridge's, so `uninstall --purge` never deletes from a
+/// folder it didn't make.
+pub const MARKER: &str = ".agent-bridge";
+
 pub fn open() -> Result<Connection> {
     open_at(&data_dir())
 }
 
-/// Open (creating if needed) the bridge database in `dir`.
+/// Open (creating if needed) the bridge database in `dir`, and mark the folder as the bridge's.
 pub fn open_at(dir: &std::path::Path) -> Result<Connection> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let marker = dir.join(MARKER);
+    if !marker.exists() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&marker).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(b"This folder belongs to agent-bridge. `agent-bridge uninstall --purge` deletes only its own files here.\n")
+        });
+    }
     let path = dir.join("bridge.sqlite");
     let conn = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
     for p in [path.clone(), path.with_extension("sqlite-wal"), path.with_extension("sqlite-shm")] {
@@ -254,6 +267,16 @@ pub fn endpoint_is_old(conn: &Connection, client: &str, session: &str) -> Result
 pub fn event_tx(conn: &Connection, pair: Option<&str>, kind: &str, detail: &str) -> Result<()> {
     conn.execute("INSERT INTO events(at,pair_id,kind,detail) VALUES (?1,?2,?3,?4)", params![now(), pair, kind, detail])?;
     Ok(())
+}
+
+/// Note that something was observed now (for `doctor`): a Codex call carrying its threadId, a Claude
+/// session start, a confirmed Claude session record. Best effort, one row per kind.
+pub fn mark_seen(conn: &Connection, what: &str) {
+    let _ = conn.execute("INSERT INTO seen(what,at) VALUES (?1,?2) ON CONFLICT(what) DO UPDATE SET at=?2", params![what, now()]);
+}
+
+pub fn seen_at(conn: &Connection, what: &str) -> Option<i64> {
+    conn.query_row("SELECT at FROM seen WHERE what=?1", params![what], |r| r.get(0)).optional().ok().flatten()
 }
 
 /// Best-effort diagnostic event: never fails the operation it describes.
