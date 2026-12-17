@@ -90,6 +90,16 @@ def wait(pred, secs=6):
 def codex_calls():
     return open(CALLS).read() if os.path.exists(CALLS) else ""
 
+def ids_with(txt, needle):
+    """Message ids in an inbox result whose body contains `needle`."""
+    out, cur = [], None
+    for line in txt.splitlines():
+        if line.startswith("--- message "):
+            cur = line.split()[2]
+        elif cur and needle in line:
+            out.append(cur)
+    return out
+
 def bridge_db():
     return sqlite3.connect(f"{DATA}/bridge.sqlite")
 
@@ -258,6 +268,26 @@ claude.call("send", {"pair_id": pair, "kind": "update", "text": "minute 13"})
 ok(wait(lambda: wakes() == n + 3, 4), "after the read, the next update wakes at once")
 err, txt = codex.call("inbox", {}, thread="codex-A")
 codex.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread="codex-A")
+
+# Restart between inbox and ack: the recipient recovers the same message once; nobody else can.
+claude.call("send", {"pair_id": pair, "kind": "update", "text": "recover me"})
+err, txt = codex.call("inbox", {}, thread="codex-A")
+rid = (ids_with(txt, "recover me") or [""])[0]
+ok(rid.startswith("m-"), f"read {rid} without acking it")
+codex.p.terminate(); codex = Mcp("codex", T)
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok(rid in txt and "recover me" not in txt, "after a restart inbox lists the unacknowledged id, without redelivering it as new")
+err, txt = codex.call("read", {"message_id": rid, "offset": 0}, thread="codex-C")
+ok(err, "another chat can't recover it")
+err, txt = codex.call("inbox", {}, thread="codex-C")
+ok(rid not in txt, "another chat's inbox doesn't list it")
+err, txt = codex.call("read", {"message_id": rid, "offset": 0}, thread="codex-A")
+ok(not err and "recover me" in txt, "the recipient recovers it with the same id")
+codex.call("ack", {"message_ids": [rid]}, thread="codex-A")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok(rid not in txt, "once acknowledged it is no longer listed")
+err, txt = codex.call("read", {"message_id": rid, "offset": 0}, thread="codex-A")
+ok(err, "and can't be recovered again")
 
 # Failed hand-off: retried with backoff, then undelivered, still readable while the pair is valid.
 open(f"{T}/codex-fail", "w").close()

@@ -65,7 +65,7 @@ pub fn tool_list() -> Value {
                 "asks_for_changes": {"type": "boolean", "description": "true if this asks the other agent to change files or run something that changes state (refused in discussion mode)"},
                 "progress": {"type": "string", "description": "Optional one-line note of what you are working on now (shown by `progress`)"}},
                 "required": ["pair_id", "kind", "text"]}}),
-        json!({"name": "inbox", "description": "Fetch bridge messages for this chat (only from pairs that are still valid). Call it when a bridge notice arrives. Then ack them.",
+        json!({"name": "inbox", "description": "Fetch bridge messages for this chat (only from pairs that are still valid). Call it when a bridge notice arrives. Then ack them. It also lists messages read earlier but never acknowledged, which `read` (offset 0) shows again.",
             "inputSchema": {"type": "object", "properties": {"pair_id": pair_id.clone()}}}),
         json!({"name": "read", "description": "Read more of a long message (16 KB parts).", "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string"}, "offset": {"type": "integer"}}, "required": ["message_id", "offset"]}}),
         json!({"name": "ack", "description": "Acknowledge messages you have read; their content is deleted from the bridge.", "inputSchema": {"type": "object", "properties": {"message_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["message_ids"]}}),
@@ -512,8 +512,10 @@ fn inbox_tx(ctx: &Ctx, a: &Value) -> Result<String> {
         params![ctx.me.client.as_str(), ctx.me.session],
         |r| r.get(0),
     )?;
+    let unacked = unacked_list(ctx, filter)?;
     if rows.is_empty() {
-        return Ok(if paused > 0 { format!("No deliverable messages ({paused} held by a paused pair).") } else { "No new bridge messages.".into() });
+        let head = if paused > 0 { format!("No deliverable messages ({paused} held by a paused pair).") } else { "No new bridge messages.".into() };
+        return Ok(head + &unacked);
     }
     let mut out = String::new();
     for (id, pair_id, disc, from, kind, trigger, reply_to, body, created) in rows {
@@ -549,8 +551,36 @@ fn inbox_tx(ctx: &Ctx, a: &Value) -> Result<String> {
     if left > 0 {
         out += &format!(" {left} more waiting: call inbox again.");
     }
+    out += &unacked;
     if paused > 0 {
         out += &format!(" {paused} more held by a paused pair.");
+    }
+    Ok(out)
+}
+
+/// Messages this chat already received but never acknowledged (for example because the client
+/// restarted before it saw the inbox result). Ids only: `read` returns the content again, so
+/// nothing is redelivered as new work by itself.
+fn unacked_list(ctx: &Ctx, filter: Option<&str>) -> Result<String> {
+    let mut st = ctx.conn.prepare(
+        "SELECT m.id, m.pair_id, m.kind, m.created_at FROM messages m JOIN pairs p ON p.id=m.pair_id
+         WHERE m.to_client=?1 AND m.to_session=?2 AND m.state='received' AND m.body IS NOT NULL AND p.state='active'
+           AND (?3 IS NULL OR m.pair_id=?3)
+         ORDER BY m.created_at LIMIT 50",
+    )?;
+    let rows: Vec<(String, String, String, i64)> = st
+        .query_map(params![ctx.me.client.as_str(), ctx.me.session, filter], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    let rows: Vec<_> = rows.into_iter().filter(|(_, pair, _, _)| !stop_flag(pair)).collect();
+    if rows.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = format!(
+        "\n\nRead earlier but not acknowledged ({}). If you already acted on them, just ack them; if you lost them, `read` with offset 0 shows one again:\n",
+        rows.len()
+    );
+    for (id, pair, kind, created) in rows {
+        out += &format!("- {id} | pair {pair} | {kind} | sent {}\n", hhmm(created));
     }
     Ok(out)
 }

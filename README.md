@@ -67,7 +67,7 @@ Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete it
 - **Wake-up:**
   - Claude is woken through its own per-session inbox socket (`$CLAUDE_CODE_MESSAGING_SOCKET`).
   - Codex is woken with `codex queue --thread <id>`, using the ChatGPT app's bundled `codex`. The app picks the message up from its queue and starts a turn.
-  - The wake-up notice carries **no content**. The agent calls `inbox`, which checks the pair, the caller and the deadline before releasing the message. `ack` deletes the content.
+  - The wake-up notice carries **no content**. The agent calls `inbox`, which checks the pair, the caller and the deadline before releasing the message. `ack` deletes the content. If a chat read a message but never acknowledged it (for example, it restarted first), `inbox` lists that message's id, and `read` shows it again. It is never redelivered as new work.
 - **Identity:**
   - Claude: each Claude session starts its own bridge process, which inherits that session's id and socket.
   - Codex: one app server serves every thread, so the bridge reads the `threadId` that Codex attaches to each tool call. A call without it is refused.
