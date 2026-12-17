@@ -73,7 +73,7 @@ jobs:
           state() {
             local out
             out=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
-              --jq '.[] | select(.tag_name == env.TAG) | if .draft then "draft" else "published" end')
+              --jq '.[] | select(.tag_name == env.TAG) | if .draft then "draft" else "published" end') || return 1
             case "$out" in
               "") echo absent ;;
               draft|published) echo "$out" ;;
