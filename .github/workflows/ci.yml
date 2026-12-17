@@ -26,3 +26,5 @@ jobs:
         run: echo "AGENT_BRIDGE_OLD_BIN=$(tests/old-bin.sh v0.3.0)" >> "$GITHUB_ENV"
       - name: End-to-end test (fake Claude inbox and fake Codex)
         run: python3 tests/e2e.py target/release/agent-bridge
+      - name: Installer test (fake claude and codex)
+        run: python3 tests/install.py target/release/agent-bridge
