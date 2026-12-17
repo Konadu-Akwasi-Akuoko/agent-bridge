@@ -154,6 +154,10 @@ mcp_session("codex", [("whoami", {"threadId": "codex-A"})])
 code, out = run("doctor")
 line = [l for l in out.splitlines() if "threadId" in l]
 ok(code == 0 and line and line[0].startswith("PASS"), "doctor sees Codex's threadId after one call")
+mcp_session("claude", [], {"CLAUDE_CODE_SESSION_ID": "claude-0", "CLAUDE_CODE_MESSAGING_SOCKET": f"{T}/no.sock"})
+code, out = run("doctor")
+ok(code == 0 and any(l.startswith("NOT OBSERVED") and "Claude Code chats" in l for l in out.splitlines()),
+   "a server started only to be checked (no tool call, as `claude mcp get` does) isn't counted as a chat")
 json.dump({"pid": os.getpid(), "sessionId": "claude-1", "messagingSocketPath": f"{T}/no.sock"}, open(f"{HOME}/.claude/sessions/{os.getpid()}.json", "w"))
 mcp_session("claude", [("whoami", None)], {"CLAUDE_CODE_SESSION_ID": "claude-1", "CLAUDE_CODE_MESSAGING_SOCKET": f"{T}/no.sock"})
 code, out = run("doctor", "--live")

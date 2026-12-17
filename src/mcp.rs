@@ -23,11 +23,8 @@ pub fn serve(client: Client) -> Result<()> {
         // Before registering, which records this host for the session.
         identity::restore_verified(&conn, &mut me)?;
         identity::register(&conn, &me)?;
-        db::mark_seen(&conn, "claude_session");
-        // Only a record read now counts, not a confirmation restored from an earlier process.
-        if me.host_check == identity::HostCheck::Same {
-            db::mark_seen(&conn, "claude_record");
-        }
+        // Nothing is recorded for doctor until a tool is called: `claude mcp get` starts the server
+        // only to check it, outside any chat.
         rearm_pending_for(&conn, &me.session, retrier.owner())?;
         retrier.kick();
         Some(me)
