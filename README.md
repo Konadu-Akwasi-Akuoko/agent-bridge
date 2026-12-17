@@ -12,21 +12,50 @@ One Rust binary, one install per Mac user, used from every project. Nothing runs
 - macOS.
 - [Claude Code](https://code.claude.com/docs/en/overview): the Code tab in Claude Desktop, or the CLI, with `claude` on your `PATH`.
 - The ChatGPT desktop app with Codex. The bridge uses the `codex` command bundled inside the app, or any `codex` on your `PATH`.
-- Rust (stable) to build it.
+- Rust (stable), only to build it from source.
 
 ## Install
+
+### Prebuilt (Apple silicon and Intel)
+
+Each release has one universal binary in a `.tar.gz`, with its SHA-256 checksum. Check the checksum before you extract or run anything:
+
+```bash
+VER=0.5.0
+NAME="agent-bridge-$VER-macos-universal"
+curl -LO "https://github.com/Konadu-Akwasi-Akuoko/agent-bridge/releases/download/v$VER/$NAME.tar.gz"
+curl -LO "https://github.com/Konadu-Akwasi-Akuoko/agent-bridge/releases/download/v$VER/$NAME.tar.gz.sha256"
+shasum -a 256 -c "$NAME.tar.gz.sha256"
+tar -xzf "$NAME.tar.gz"
+"./$NAME/agent-bridge" install
+```
+
+- The checksum shows the file is the one the release published. It doesn't prove who built it.
+- The binary is signed ad hoc, as macOS requires for arm64 code, and isn't notarized. A copy downloaded with `curl` runs as is. If you download it in a browser and macOS refuses to open it, open System Settings → Privacy & Security and click **Open Anyway** for agent-bridge, then run it again.
+- Release builds come from `.github/workflows/release.yml` with locked dependencies; `scripts/package.sh` is the same packaging, runnable on your Mac.
+
+### From source
 
 ```bash
 git clone https://github.com/Konadu-Akwasi-Akuoko/agent-bridge.git
 cd agent-bridge
-cargo build --release
+cargo build --release --locked
 ./target/release/agent-bridge install
 ```
 
 `install` does three things:
 1. Copies the binary to `~/.local/bin/agent-bridge`.
 2. Registers it at user scope: `claude mcp add --scope user agent-bridge …` and `codex mcp add agent-bridge …`.
-3. Creates the data folder.
+3. Creates the data folder, with a `.agent-bridge` marker file in it.
+
+Running it again changes nothing. If one registration fails, install stops and says why; run it again once the cause is fixed.
+
+Check the setup with `agent-bridge doctor`. Each line is:
+- **PASS**: checked and working;
+- **FAIL**: broken, with what to do (doctor then exits with status 1);
+- **NOT OBSERVED**: the bridge hasn't seen that app use it yet, which is normal right after installing.
+
+`agent-bridge doctor --live` is stricter: both apps must have used the bridge in the last 24 hours (Codex calls carrying their thread id, and Claude chats with a readable session record).
 
 Chats that are already open need a restart, or start a new chat, before they load the bridge.
 
@@ -82,7 +111,7 @@ agent-bridge stop
 
 To stop only one pair, run `agent-bridge stop <pair-id>` (ids look like `p-1a2b3c4d`; anything else is refused and changes nothing). Run `agent-bridge stop --clear` to allow new pairs again; stopped pairs stay ended. `agent-bridge status` and `agent-bridge doctor` show the state and check the setup.
 
-Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete its data.
+Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete its data: the database and its journal files, stop flags, and the marker. Nothing else in the folder is deleted, and the folder itself only goes once it is empty. A folder with neither the marker nor a bridge database is left alone.
 
 ## How it works
 
@@ -107,6 +136,21 @@ Remove the bridge with `agent-bridge uninstall`. Add `--purge` to also delete it
 - **Mixed versions:** chats that were open before an upgrade keep running the older bridge. When the other chat may still be served by a bridge from before modes (0.3.0 or older), a new pair starts in discussion mode and the bridge says which app to restart; editing modes are refused until then. For Codex that means any older bridge process the ChatGPT app still runs, since any of them can serve a thread: quit and reopen the app. If the bridge can't list those processes (`lsof` or `ps` fails), it assumes an old one and stays in discussion. Existing pairs never change mode by themselves.
 - **Wake-up text** is fixed: the sending app and the pair id. Chat titles and folder names never go into a wake, and wherever the bridge shows them they are kept to one line.
 
+## Cost
+
+There is no background service. Each Claude Code chat starts one bridge process and the ChatGPT app starts a few for all its Codex threads; each one sleeps until a tool call or a scheduled retry. Measured with `tests/measure.py` (release build, Apple M5 Pro, macOS 27.2.1):
+
+| Setup | Bridge processes | CPU, busiest process | Memory, largest | Memory, all |
+|---|---:|---:|---:|---:|
+| 0 pairs, 1 Claude chat | 2 | 0.000 % | 4.2 MB | 8.2 MB |
+| 1 pair | 2 | 0.000 % | 4.4 MB | 8.6 MB |
+| 3 pairs + 1 unpaired chat | 5 | 0.000 % | 4.4 MB | 21.5 MB |
+
+- **CPU:** `ps -o time=` read before and after 30 idle seconds. It counts hundredths of a second and counted none, so each process used under 0.03 %.
+- **Memory:** `ps -o rss=` at the end of each window.
+- **Wake-up:** 20 ms from `send` returning to the Codex wake being handed off (median of 20, including the start of the fake `codex`); a Codex `inbox` call takes 2.4 ms.
+- **No growth:** 100 pair/disconnect cycles took the Claude process from 4.0 to 5.0 MB after 50 and 5.1 MB after 100; the Codex process stayed at 5.0 MB.
+
 ## Limits
 
 - Roles and file lists are advisory: the bridge can't stop an edit, and can't cancel an edit an agent already started when a request is withdrawn.
@@ -129,9 +173,15 @@ This project isn't affiliated with Anthropic or OpenAI.
 ```bash
 cargo test
 AGENT_BRIDGE_OLD_BIN="$(tests/old-bin.sh v0.3.0)" python3 tests/e2e.py target/release/agent-bridge
+python3 tests/install.py target/release/agent-bridge
+python3 tests/measure.py target/release/agent-bridge
 ```
 
-`tests/e2e.py` runs the real binary against a fake Codex and a fake Claude inbox: discovery, pairing, codes, opaque wake-ups, inbox/ack, a third chat being blocked, every mode and switch from both sides, withdrawn change requests, file lists and simultaneous claims, one chat in two pairs, `/clear` and resume, controls, retries, expiry, the emergency stop, a restart, a database upgrade by four processes at once, and (with `AGENT_BRIDGE_OLD_BIN`) a v0.3.0 bridge as the other side. `tests/old-bin.sh` builds that older release from its git tag.
+- `tests/install.py` runs install, doctor, uninstall and purge in a throwaway home with fake `claude` and `codex` commands (`AGENT_BRIDGE_CLAUDE_BIN`, `AGENT_BRIDGE_CODEX_BIN`): repeated runs, a failing step, unrelated registrations that must survive, and files purge must not touch.
+- `tests/measure.py` prints the measurements below.
+- `RELEASE-CHECKLIST.md` lists what is checked by hand before a release: both real apps, Mac sleep, and a restart.
+
+`tests/e2e.py` runs the real binary against a fake Codex and a fake Claude inbox: discovery, pairing, codes, opaque wake-ups, inbox/ack, a third chat being blocked, every mode and switch from both sides, withdrawn change requests, file lists and simultaneous claims, one chat in two pairs, `/clear` and resume, controls, retries, expiry and stops while both apps are closed, the emergency stop, a restart, a database upgrade by four processes at once, and (with `AGENT_BRIDGE_OLD_BIN`) a v0.3.0 bridge as the other side. `tests/old-bin.sh` builds that older release from its git tag.
 
 `spike/RESULTS.md` records the first wake-up test in the real desktop apps.
 
