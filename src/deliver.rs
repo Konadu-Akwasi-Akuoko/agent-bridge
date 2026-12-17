@@ -39,20 +39,34 @@ pub fn notice_text(from_label: &str, pair_id: &str) -> String {
     )
 }
 
-/// Run a command, giving up (and killing it) after `secs` seconds.
+/// Run a command, giving up (and killing it) after `secs` seconds. Its error output is read while it
+/// runs (the first 4 KB are kept), so a chatty command never blocks on a full pipe, and a process it
+/// leaves behind holding the pipe can't hold up the caller past the deadline.
 pub fn run_bounded(cmd: &str, args: &[&str], secs: u64) -> Result<()> {
     let mut child = Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()?;
     let end = std::time::Instant::now() + Duration::from_secs(secs);
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut e) = child.stderr.take() {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut kept, mut buf) = (Vec::new(), [0u8; 4096]);
+            while let Ok(n) = e.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let room = 4096usize.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+        });
+    }
     loop {
         if let Some(st) = child.try_wait()? {
             if st.success() {
                 return Ok(());
             }
-            let mut err = String::new();
-            if let Some(mut e) = child.stderr.take() {
-                use std::io::Read;
-                let _ = e.read_to_string(&mut err);
-            }
+            let left = end.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(200));
+            let err = rx.recv_timeout(left).unwrap_or_default();
             bail!("{cmd} failed: {}", err.trim());
         }
         if std::time::Instant::now() >= end {
@@ -191,7 +205,7 @@ impl Retrier {
         for (id, attempts) in due {
             // Claim: only one process works on a message at a time.
             let claimed = conn.execute(
-                "UPDATE messages SET lease_owner=?2, lease_until=?3 WHERE id=?1 AND (lease_owner=?2 OR lease_until IS NULL OR lease_until<?4)",
+                "UPDATE messages SET lease_owner=?2, lease_until=?3 WHERE id=?1 AND state='queued' AND (lease_owner=?2 OR lease_until IS NULL OR lease_until<?4)",
                 params![id, self.owner, t + 60, t],
             )?;
             if claimed == 0 {
@@ -202,7 +216,10 @@ impl Retrier {
                 .optional()?;
             if pair_state.as_deref() == Some("paused") {
                 // Paused: keep it queued, stop retrying; `resume` re-arms it.
-                conn.execute("UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1", params![id])?;
+                conn.execute(
+                    "UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state='queued' AND lease_owner=?2",
+                    params![id, self.owner],
+                )?;
                 continue;
             }
             // One wake per chat and pair: if the recipient already has a wake outstanding for this
@@ -214,19 +231,21 @@ impl Retrier {
                    notified_at=(SELECT MAX(o.notified_at) FROM messages o WHERE o.pair_id=messages.pair_id
                      AND o.to_client=messages.to_client AND o.to_session=messages.to_session AND o.id<>messages.id
                      AND o.state='notified' AND o.body IS NOT NULL)
-                 WHERE id=?1 AND state='queued' AND COALESCE(trigger,'')<>'agreement' AND EXISTS (
+                 WHERE id=?1 AND state='queued' AND lease_owner=?3 AND NOT (kind='system' AND COALESCE(trigger,'')='agreement')
+                   AND NOT (asks_for_changes=1 AND rev<(SELECT p.rev FROM pairs p WHERE p.id=messages.pair_id))
+                   AND EXISTS (SELECT 1 FROM pairs p WHERE p.id=messages.pair_id AND p.state='active' AND p.deadline>?4) AND EXISTS (
                    SELECT 1 FROM messages o WHERE o.pair_id=messages.pair_id AND o.to_client=messages.to_client
                      AND o.to_session=messages.to_session AND o.id<>messages.id AND o.state='notified'
                      AND o.body IS NOT NULL AND o.notified_at>?2)",
-                params![id, t - JOIN_SECS],
+                params![id, t - JOIN_SECS, self.owner, t],
             )?;
             if joined > 0 {
                 continue;
             }
             if attempts as usize >= BACKOFF.len() {
                 conn.execute(
-                    "UPDATE messages SET state='undelivered', next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state IN ('queued','notified')",
-                    params![id],
+                    "UPDATE messages SET state='undelivered', next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state='queued' AND lease_owner=?2",
+                    params![id, self.owner],
                 )?;
                 db::event(conn, None, "undelivered", &id);
                 continue;
@@ -262,5 +281,27 @@ impl Retrier {
             |r| r.get(0),
         )?;
         Ok(next.map(|n| (n - now()).max(1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn bounded_commands() {
+        assert!(run_bounded("/bin/sh", &["-c", "exit 0"], 5).is_ok());
+        // More error output than a pipe holds: read while it runs, kept short.
+        let t = Instant::now();
+        let e = run_bounded("/bin/sh", &["-c", "head -c 300000 /dev/zero | tr '\\0' x >&2; exit 3"], 5).unwrap_err().to_string();
+        assert!(t.elapsed() < Duration::from_secs(4) && e.len() < 4200, "{} bytes in {:?}", e.len(), t.elapsed());
+        // A process left behind holding the pipe doesn't hold up the caller past the deadline.
+        let t = Instant::now();
+        assert!(run_bounded("/bin/sh", &["-c", "sleep 20 >&2 & exit 1"], 2).is_err());
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        let t = Instant::now();
+        assert!(run_bounded("/bin/sleep", &["20"], 1).unwrap_err().to_string().contains("within 1 s"));
+        assert!(t.elapsed() < Duration::from_secs(3));
     }
 }

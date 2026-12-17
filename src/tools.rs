@@ -296,12 +296,14 @@ fn apply_mode_tx(ctx: &Ctx, p: &Pair, side: &str, mode: &str, lead: Option<&str>
         bail!("pair {} is paused; the user can resume it first, then change the mode", p.id);
     }
     let (oc, os) = p.other(side);
-    if is_editing(mode) && db::endpoint_is_old(ctx.conn, oc, os)? {
+    if is_editing(mode)
+        && let Some(old) = old_side(ctx, (oc, os))?
+    {
         bail!(
-            "the {} side still runs an older agent-bridge that doesn't know modes, so this pair stays in {}. Restart {}, then ask again.",
-            label(oc),
+            "the {} side may still run an older agent-bridge that doesn't know modes, so this pair stays in {}. Restart {}, then ask again.",
+            label(old),
             p.mode,
-            app_to_restart(oc)
+            app_to_restart(old)
         );
     }
     let t = now();
@@ -319,10 +321,11 @@ fn apply_mode_tx(ctx: &Ctx, p: &Pair, side: &str, mode: &str, lead: Option<&str>
          WHERE pair_id=?1 AND asks_for_changes=1 AND rev<?2 AND state IN ('queued','notified','undelivered','received')",
         params![p.id, rev],
     )?;
-    // An earlier agreement notice the peer hasn't read yet is out of date: this one replaces it.
+    // An earlier agreement notice that already woke the peer but wasn't read is out of date: this
+    // one replaces it. One still waiting to wake the peer stays, so every change gets its wake.
     ctx.conn.execute(
         "UPDATE messages SET state='superseded', body=NULL, next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL
-         WHERE pair_id=?1 AND trigger='agreement' AND state IN ('queued','notified','undelivered')",
+         WHERE pair_id=?1 AND kind='system' AND trigger='agreement' AND state IN ('notified','undelivered')",
         params![p.id],
     )?;
     db::event_tx(
@@ -432,10 +435,25 @@ fn find_sessions(ctx: &Ctx, a: &Value) -> Result<String> {
 
 // ---------- pairing ----------
 
+/// Which side of a new or changed agreement may still be served by a bridge from before modes: the
+/// other chat, or, for a Codex caller, another Codex bridge process the app runs (any of them may
+/// serve this thread). A Claude caller is this process, which is current.
+fn old_side<'a>(ctx: &Ctx, other: (&'a str, &str)) -> Result<Option<&'a str>> {
+    if db::endpoint_is_old(ctx.conn, other.0, other.1)? {
+        return Ok(Some(other.0));
+    }
+    if ctx.me.client == Client::Codex && other.0 != "codex" && db::endpoint_is_old(ctx.conn, "codex", &ctx.me.session)? {
+        return Ok(Some("codex"));
+    }
+    Ok(None)
+}
+
 /// The mode a new pair starts in: what the user asked for, else collaborative, else discussion when
 /// the other side still runs a bridge that doesn't know modes. Returns (mode, lead, note).
 fn starting_mode(ctx: &Ctx, other: (&str, &str), asked: Option<(String, Option<String>)>) -> Result<(String, Option<String>, String)> {
-    let old = db::endpoint_is_old(ctx.conn, other.0, other.1)?;
+    let old_app = old_side(ctx, other)?;
+    let old = old_app.is_some();
+    let other = (old_app.unwrap_or(other.0), other.1);
     Ok(match asked {
         Some((m, l)) => {
             if old && is_editing(&m) {
@@ -553,6 +571,10 @@ fn pair(ctx: &Ctx, a: &Value) -> Result<String> {
     }
     let me = ctx.me;
     let (p, note) = in_tx(ctx.conn, || {
+        // Checked again under the write lock: the chat may have been cleared since the search.
+        if c.client == Client::Claude && identity::claude_session_current(ctx.conn, &c.session) == Some(false) {
+            bail!("that Claude chat was cleared (/clear) and serves another conversation now. Ask the user to resume it, or pair with the new one");
+        }
         pair_tx(ctx, (me.client.as_str(), &me.session, &me.project), (c.client.as_str(), &c.session, &c.project), true, asked.clone())
     })?;
     ctx.retrier.kick();
@@ -696,6 +718,13 @@ fn send_tx(ctx: &Ctx, a: &Value) -> Result<String> {
     let (to_client, to_session) = p.other(side);
     let (to_client, to_session) = (to_client.to_string(), to_session.to_string());
     let mut trigger = s(a, "trigger").map(str::to_string);
+    // Only the triggers the tool lists come from a caller; the bridge's own markers (agreement,
+    // pairing_summary) are set here and never accepted from outside.
+    if let Some(tr) = &trigger
+        && !OPENING_TRIGGERS.contains(&tr.as_str())
+    {
+        bail!("unknown trigger {tr:?} (finding|milestone|blocker|review_request|user_request|question)");
+    }
     let mut reply_to = None;
     let mut discussion = s(a, "discussion_id").map(str::to_string);
     match kind {
@@ -837,6 +866,10 @@ fn normalize_path(raw: &str) -> Result<String> {
         }
     };
     let s = out.to_string_lossy().into_owned();
+    // The resolved path can differ from the spelling (a symlink into a folder with a newline).
+    if s.chars().any(char::is_control) {
+        bail!("{raw} resolves to a path with control characters");
+    }
     if s.len() > MAX_PATH {
         bail!("{raw} resolves to a path longer than {MAX_PATH} characters");
     }
@@ -868,7 +901,7 @@ fn claim_files(ctx: &Ctx, p: &Pair, side: &str, files: Vec<String>) -> Result<St
             "\nOverlap: {peer} took {} of these {} ago: {}. Nothing is locked; agree with {peer} who edits each before changing them.",
             overlap.len(),
             human_secs(t - their_at.unwrap_or(t)),
-            overlap.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            overlap.iter().map(|s| shown_path(s)).collect::<Vec<_>>().join(", ")
         );
     }
     Ok(out)
@@ -884,7 +917,7 @@ fn files_text(p: &Pair, side: &str, who: &str) -> String {
                 f.len(),
                 human_secs(age),
                 if age >= FILES_STALE_SECS { " (stale)" } else { "" },
-                f.join(", ")
+                f.iter().map(|s| shown_path(s)).collect::<Vec<_>>().join(", ")
             )
         }
         _ => format!("{who} took no files"),
@@ -1396,6 +1429,9 @@ mod tests {
         assert!(normalize_path("relative/a.rs").is_err());
         assert!(normalize_path("").is_err());
         assert!(normalize_path(&format!("{}/a\nb.rs", dir.display())).is_err(), "no control characters");
+        std::fs::create_dir_all(dir.join("bad\nname")).unwrap();
+        std::os::unix::fs::symlink(dir.join("bad\nname"), dir.join("clean")).unwrap();
+        assert!(normalize_path(&format!("{}/clean/x.rs", dir.display())).is_err(), "nor through a symlink");
         // A new file behind a symlink and `..`: the file system's meaning, not the spelling's.
         std::fs::create_dir_all(dir.join("other/sub")).unwrap();
         std::os::unix::fs::symlink(dir.join("other/sub"), dir.join("link")).unwrap();
@@ -1419,9 +1455,7 @@ mod tests {
     #[test]
     fn deadline_checked_at_release() {
         let tmp = std::env::temp_dir().join(format!("ab-deadline-{}", std::process::id()));
-        // SAFETY: the only test that reads AGENT_BRIDGE_HOME.
-        unsafe { std::env::set_var("AGENT_BRIDGE_HOME", &tmp) };
-        let conn = db::open().unwrap();
+        let conn = db::open_at(&tmp).unwrap();
         let past = now() - 5;
         conn.execute(
             "INSERT INTO pairs(id,a_client,a_session,a_project,b_client,b_session,b_project,mode,state,created_at,deadline,rev,a_files,a_files_at)
