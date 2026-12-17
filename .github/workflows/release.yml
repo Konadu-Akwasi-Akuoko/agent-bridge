@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+# One release run per tag at a time; a second run waits instead of racing the first.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     # Builds, tests and packages with read-only access; it can't change the repository or releases.
@@ -63,20 +68,36 @@ jobs:
           ver="${TAG#v}"
           file="dist/agent-bridge-$ver-macos-universal.tar.gz"
           test -f "$file" && test -f "$file.sha256"
-          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
-            if [ "$draft" != "true" ]; then
-              echo "$TAG is already published; its files are never replaced. Make a new version instead." >&2
-              exit 1
-            fi
-            # A draft left by an earlier run: replace its files and finish publishing it.
-            gh release upload "$TAG" "$file" "$file.sha256" --clobber
-          else
+          # The release's state: absent, draft or published. The tag lookup endpoint doesn't show
+          # drafts, so the list is searched; any API failure stops the job.
+          state() {
+            local out
+            out=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
+              --jq '.[] | select(.tag_name == env.TAG) | if .draft then "draft" else "published" end')
+            case "$out" in
+              "") echo absent ;;
+              draft|published) echo "$out" ;;
+              *) echo "more than one release for $TAG: $out" >&2; return 1 ;;
+            esac
+          }
+          s=$(state) || exit 1
+          if [ "$s" = published ]; then
+            echo "$TAG is already published; its files are never replaced. Make a new version instead." >&2
+            exit 1
+          elif [ "$s" = absent ]; then
             gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file dist/notes.md "$file" "$file.sha256"
+          else
+            # A draft left by an earlier run: check again right before replacing its files.
+            [ "$(state)" = draft ] || { echo "$TAG changed state; stopping" >&2; exit 1; }
+            gh release upload "$TAG" "$file" "$file.sha256" --clobber
           fi
           # Publish only if the release holds exactly these two files, byte for byte.
+          want=$(printf '%s\n' "$(basename "$file")" "$(basename "$file").sha256" | sort)
+          have=$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)
+          [ "$have" = "$want" ] || { echo "unexpected release files: $have" >&2; exit 1; }
           mkdir check
           gh release download "$TAG" --dir check
-          test "$(ls check | sort)" = "$(printf '%s\n' "$(basename "$file")" "$(basename "$file").sha256" | sort)"
-          cmp check/"$(basename "$file")" "$file"
-          cmp check/"$(basename "$file")".sha256 "$file.sha256"
+          cmp "check/$(basename "$file")" "$file"
+          cmp "check/$(basename "$file").sha256" "$file.sha256"
+          [ "$(state)" = draft ] || { echo "$TAG changed state; stopping" >&2; exit 1; }
           gh release edit "$TAG" --draft=false
