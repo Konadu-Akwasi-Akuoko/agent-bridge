@@ -685,7 +685,7 @@ procs = [subprocess.Popen([BIN, "status"], env=dict(ENV, AGENT_BRIDGE_HOME=D2), 
 codes = [p.wait(timeout=30) for p in procs]
 m = sqlite3.connect(f"{D2}/bridge.sqlite")
 cols = [r[1] for r in m.execute("PRAGMA table_info(pairs)")]
-ok(codes == [0, 0, 0, 0] and m.execute("PRAGMA user_version").fetchone()[0] == 3, "four processes upgrade one v0.3.0 database at once without an error")
+ok(codes == [0, 0, 0, 0] and m.execute("PRAGMA user_version").fetchone()[0] == 4, "four processes upgrade one v0.3.0 database at once without an error")
 ok(cols.count("rev") == 1 and cols.count("lead") == 1, "each new column is added once")
 ok(m.execute("SELECT mode, rev, lead FROM pairs").fetchone() == ("discussion", 1, None), "the existing pair keeps its mode: no silent upgrade")
 m.execute("PRAGMA user_version=99"); m.commit(); m.close()
@@ -794,6 +794,57 @@ ok(not err, "after --clear new pairs are allowed")
 claude.p.terminate(); claude = Mcp("claude", P1, {"CLAUDE_CODE_SESSION_ID": "claude-1", "CLAUDE_CODE_MESSAGING_SOCKET": SOCK})
 err, txt = claude.call("status", {"pair_id": pair})
 ok("revoked" in txt, "revocation survives a restart")
+
+# While both apps are closed: a deadline that passes releases nothing when they come back.
+def fresh_pair():
+    err, txt = codex.call("pair_code", {}, thread="codex-A")
+    code = txt.split("Pairing code: ")[1].split()[0]
+    err, txt = claude.call("accept_code", {"code": code})
+    assert not err, txt
+    pid = c.execute("SELECT id FROM pairs WHERE state='active' ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()[0]
+    drain(claude); drain(codex, "codex-A")
+    return pid
+def close_both():
+    for m in (claude, codex):
+        m.p.terminate(); m.p.wait()
+def open_both():
+    return (Mcp("claude", P1, {"CLAUDE_CODE_SESSION_ID": "claude-1", "CLAUDE_CODE_MESSAGING_SOCKET": SOCK}), Mcp("codex", T))
+pX = fresh_pair()
+claude.call("send", {"pair_id": pX, "kind": "update", "text": "sent just before the deadline"})
+wait(lambda: wakes() > 0, 2)
+close_both()
+mX = c.execute("SELECT id FROM messages WHERE body='sent just before the deadline'").fetchone()[0]
+c.execute("UPDATE pairs SET deadline=? WHERE id=?", (int(time.time()) - 1, pX))
+c.execute("UPDATE messages SET state='queued', next_attempt_at=?, lease_owner=NULL, lease_until=NULL WHERE id=?", (int(time.time()), mX)); c.commit()
+n = wakes()
+claude, codex = open_both()
+time.sleep(2.5)
+ok(wakes() == n, "a retry after the deadline wakes nobody")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok("sent just before the deadline" not in txt, "and the inbox releases nothing")
+err, txt = codex.call("read", {"message_id": mX, "offset": 0}, thread="codex-A")
+ok(err and "sent just before" not in txt, "nor does read")
+ok(c.execute("SELECT body FROM messages WHERE id=?", (mX,)).fetchone() == (None,) and c.execute("SELECT state FROM pairs WHERE id=?", (pX,)).fetchone()[0] != "active",
+   "the pair is ended and its content deleted")
+
+# A stop from Terminal while both apps are closed holds when they come back.
+pY = fresh_pair()
+claude.call("send", {"pair_id": pY, "kind": "update", "text": "waiting while the apps are closed"})
+wait(lambda: wakes() > n, 2)
+close_both()
+c.execute("UPDATE messages SET state='queued', next_attempt_at=?, lease_owner=NULL, lease_until=NULL WHERE body='waiting while the apps are closed'", (int(time.time()),)); c.commit()
+r = subprocess.run([BIN, "stop", pY], env=ENV, capture_output=True, text=True)
+ok(r.returncode == 0 and f"Confirmed: pair {pY}" in r.stdout, "stop works with neither app running")
+n = wakes()
+claude, codex = open_both()
+time.sleep(2.5)
+ok(wakes() == n, "nothing wakes after the apps come back")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+ok("waiting while the apps are closed" not in txt, "the stopped pair releases nothing")
+err, txt = claude.call("status", {"pair_id": pY})
+ok("revoked" in txt, "and both sides see it revoked")
+err, txt = codex.call("send", {"pair_id": pY, "kind": "update", "text": "after the stop"}, thread="codex-A")
+ok(err, "and can't send")
 
 claude.p.terminate(); codex.p.terminate()
 srv.close()
