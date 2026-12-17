@@ -53,10 +53,11 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("messages", "rev", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "bridge_version", "TEXT"),
     ("sessions", "host_pid", "INTEGER"),
+    ("sessions", "host_verified", "INTEGER NOT NULL DEFAULT 0"),
     ("codes", "mode", "TEXT"),
     ("codes", "lead", "TEXT"),
 ];
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// What this bridge process understands. 2: modes, revisions and file lists. Processes from before
 /// it (v0.3.0 and older) never write a row in `procs`, so they count as level 1.
@@ -98,6 +99,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let r = (|| -> Result<()> {
+        // Read again under the lock: another process may have upgraded it meanwhile, possibly to a
+        // newer schema. Upgrades only add tables and columns, so a newer one is kept as it is.
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v >= SCHEMA_VERSION {
+            return Ok(());
+        }
         conn.execute_batch(SCHEMA)?;
         for (table, col, decl) in COLUMNS {
             let has: i64 = conn.query_row(
@@ -123,6 +130,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// Record this bridge process, so a peer can tell whether the process serving a chat is up to date.
+/// `started_at` lets a later check tell this process from another one that reuses its pid.
 pub fn register_proc(conn: &Connection, client: &str) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO procs(pid,client,level,version,started_at) VALUES (?1,?2,?3,?4,?5)",
@@ -135,30 +143,84 @@ pub fn unregister_proc(conn: &Connection) {
     let _ = conn.execute("DELETE FROM procs WHERE pid=?1", params![std::process::id()]);
 }
 
-pub fn pid_alive(pid: i64) -> bool {
-    pid > 0
-        && std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-}
-
-/// Whether the bridge process that last served this chat is still running and predates modes.
-/// A chat whose process is gone (or never called) will be served next by the installed binary.
-pub fn endpoint_is_old(conn: &Connection, client: &str, session: &str) -> Result<bool> {
-    let pid: Option<i64> = conn
-        .query_row("SELECT pid FROM sessions WHERE client=?1 AND session=?2", params![client, session], |r| r.get(0))
-        .optional()?
-        .flatten();
-    let Some(pid) = pid else { return Ok(false) };
-    if pid as u32 == std::process::id() || !pid_alive(pid) {
-        return Ok(false);
+/// Running processes among `pids`, with their start time (seconds since the epoch) and command line.
+fn proc_info(pids: &[i64]) -> Vec<(i64, i64, String)> {
+    if pids.is_empty() {
+        return Vec::new();
     }
-    let level: Option<i64> = conn.query_row("SELECT level FROM procs WHERE pid=?1", params![pid], |r| r.get(0)).optional()?;
-    Ok(level.unwrap_or(1) < PROTOCOL_LEVEL)
+    let list = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+    let Ok(out) = std::process::Command::new("/bin/ps").args(["-o", "pid=,etime=,command=", "-p", &list]).output() else {
+        return Vec::new();
+    };
+    let t = now();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let pid: i64 = it.next()?.parse().ok()?;
+            let age = parse_etime(it.next()?)?;
+            Some((pid, t - age, it.collect::<Vec<_>>().join(" ")))
+        })
+        .collect()
 }
 
+/// `ps` elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
+fn parse_etime(e: &str) -> Option<i64> {
+    let (days, rest) = match e.split_once('-') {
+        Some((d, r)) => (d.parse::<i64>().ok()?, r),
+        None => (0, e),
+    };
+    let parts: Vec<i64> = rest.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let secs = match parts.as_slice() {
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => return None,
+    };
+    Some(days * 86400 + secs)
+}
+
+/// Whether a running bridge process with this pid and start time registered as up to date. A pid
+/// reused by another process doesn't match: its start time differs from the registered one.
+fn proc_is_current(conn: &Connection, pid: i64, started: i64) -> Result<bool> {
+    let row: Option<(i64, i64)> =
+        conn.query_row("SELECT level, started_at FROM procs WHERE pid=?1", params![pid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    Ok(matches!(row, Some((level, at)) if level >= PROTOCOL_LEVEL && (at - started).abs() <= 10))
+}
+
+/// Whether a chat may be served by a running bridge process that predates modes.
+/// - Claude: each conversation has its own bridge process, recorded with the session.
+/// - Codex: the app runs a few bridge processes for all its threads, and a thread can be served by
+///   one that never called the bridge yet. So every running Codex bridge process that has this
+///   database open must be up to date (`lsof`, scoped to this data folder).
+pub fn endpoint_is_old(conn: &Connection, client: &str, session: &str) -> Result<bool> {
+    let me = std::process::id() as i64;
+    let pids: Vec<i64> = if client == "codex" {
+        let out = std::process::Command::new("/usr/sbin/lsof").args(["-t", "--"]).arg(db_path()).output()?;
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
+    } else {
+        conn.query_row("SELECT pid FROM sessions WHERE client=?1 AND session=?2", params![client, session], |r| r.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten()
+            .into_iter()
+            .collect()
+    };
+    for (pid, started, cmd) in proc_info(&pids.into_iter().filter(|p| *p != me).collect::<Vec<_>>()) {
+        let serves = cmd.contains("agent-bridge") && cmd.contains(" mcp") && cmd.contains(&format!("--client {client}"));
+        if serves && !proc_is_current(conn, pid, started)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Record an event that belongs to a state change: inside the caller's transaction, so a failed
+/// insert undoes the change.
+pub fn event_tx(conn: &Connection, pair: Option<&str>, kind: &str, detail: &str) -> Result<()> {
+    conn.execute("INSERT INTO events(at,pair_id,kind,detail) VALUES (?1,?2,?3,?4)", params![now(), pair, kind, detail])?;
+    Ok(())
+}
+
+/// Best-effort diagnostic event: never fails the operation it describes.
 pub fn event(conn: &Connection, pair: Option<&str>, kind: &str, detail: &str) {
     let _ = conn.execute(
         "INSERT INTO events(at,pair_id,kind,detail) VALUES (?1,?2,?3,?4)",
@@ -216,6 +278,16 @@ pub fn sweep(conn: &Connection) -> Result<()> {
     )?;
     tx.execute("DELETE FROM codes WHERE expires_at<=?1 OR used=1", params![t])?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Delete a just-ended pair's queued content, progress notes and file lists, in the caller's transaction.
+pub fn purge_pair(conn: &Connection, pair: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE messages SET body=NULL, state='purged', lease_owner=NULL, lease_until=NULL WHERE body IS NOT NULL AND pair_id=?1",
+        params![pair],
+    )?;
+    conn.execute("UPDATE pairs SET a_progress=NULL, b_progress=NULL, a_files=NULL, b_files=NULL WHERE id=?1", params![pair])?;
     Ok(())
 }
 
@@ -317,4 +389,18 @@ pub fn all_pairs(conn: &Connection, live_only: bool) -> Result<Vec<Pair>> {
     let mut st = conn.prepare(&format!("SELECT {PAIR_COLS} FROM pairs {filter} ORDER BY created_at DESC LIMIT 100"))?;
     let v = st.query_map([], row_pair)?.collect::<Result<Vec<_>, _>>()?;
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_times() {
+        assert_eq!(parse_etime("00:05"), Some(5));
+        assert_eq!(parse_etime("12:34"), Some(754));
+        assert_eq!(parse_etime("01:00:00"), Some(3600));
+        assert_eq!(parse_etime("2-03:00:01"), Some(2 * 86400 + 3 * 3600 + 1));
+        assert_eq!(parse_etime("bad"), None);
+    }
 }
