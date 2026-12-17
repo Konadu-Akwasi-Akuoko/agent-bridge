@@ -55,10 +55,10 @@ trap 'rm -rf "$check"' EXIT
 (cd dist && shasum -a 256 -c "$name.tar.gz.sha256")
 tar -C "$check" -xzf "$out.tar.gz"
 bin="$check/$name/agent-bridge"
-"$bin" --version | grep -qx "agent-bridge $ver"
+"$bin" --version | grep -Fqx "agent-bridge $ver"
 python3 tests/install.py "$bin"
 if arch -x86_64 /usr/bin/true 2>/dev/null; then
-  arch -x86_64 "$bin" --version | grep -qx "agent-bridge $ver"
+  arch -x86_64 "$bin" --version | grep -Fqx "agent-bridge $ver"
   echo "x86_64 slice runs (Rosetta)"
 else
   echo "x86_64 slice not run: Rosetta isn't installed here"

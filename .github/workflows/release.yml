@@ -5,15 +5,19 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build:
+    # Builds, tests and packages with read-only access; it can't change the repository or releases.
     runs-on: macos-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the mixed-version check builds v0.3.0 from its tag
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -24,19 +28,55 @@ jobs:
           cargo build --release --locked
           echo "AGENT_BRIDGE_OLD_BIN=$(tests/old-bin.sh v0.3.0)" >> "$GITHUB_ENV"
       - run: python3 tests/e2e.py target/release/agent-bridge
+      - run: python3 tests/install.py target/release/agent-bridge
       - name: Package (tag check, universal binary, signature, archive test)
         run: scripts/package.sh "$GITHUB_REF_NAME"
+      - name: Release notes
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v v="$ver" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > dist/notes.md
+          test -s dist/notes.md || { echo "CHANGELOG.md has no entry for $ver" >&2; exit 1; }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    # Only this job can write, and it runs no code from the repository.
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
-          ver="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
+          ver="${TAG#v}"
           file="dist/agent-bridge-$ver-macos-universal.tar.gz"
-          awk -v v="$ver" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            # Made by hand already: add the files.
-            gh release upload "$GITHUB_REF_NAME" "$file" "$file.sha256" --clobber
+          test -f "$file" && test -f "$file.sha256"
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != "true" ]; then
+              echo "$TAG is already published; its files are never replaced. Make a new version instead." >&2
+              exit 1
+            fi
+            # A draft left by an earlier run: replace its files and finish publishing it.
+            gh release upload "$TAG" "$file" "$file.sha256" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "$file" "$file.sha256"
-            gh release edit "$GITHUB_REF_NAME" --draft=false
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file dist/notes.md "$file" "$file.sha256"
           fi
+          # Publish only if the release holds exactly these two files, byte for byte.
+          mkdir check
+          gh release download "$TAG" --dir check
+          test "$(ls check | sort)" = "$(printf '%s\n' "$(basename "$file")" "$(basename "$file").sha256" | sort)"
+          cmp check/"$(basename "$file")" "$file"
+          cmp check/"$(basename "$file")".sha256 "$file.sha256"
+          gh release edit "$TAG" --draft=false
