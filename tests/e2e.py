@@ -168,6 +168,33 @@ ok(err and "closed" in txt, "a closed discussion takes no more requests")
 err, txt = claude.call("send", {"pair_id": pair, "kind": "update", "text": "token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123"})
 ok(err and "credential" in txt, "credential-looking text is refused")
 
+# A refused send leaves nothing behind and wakes no one, in both directions.
+FAKE_KEY = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123"
+codex_wakes = lambda: codex_calls().count("--thread codex-A")
+for name, sender, thread, wake_count, receiver, rthread in [("Claude -> Codex", claude, None, codex_wakes, codex, "codex-A"),
+                                                            ("Codex -> Claude", codex, "codex-A", lambda: len(received), claude, None)]:
+    # Start with the receiver's inbox read, so the new request can't join an older outstanding wake.
+    err, txt = receiver.call("inbox", {}, thread=rthread)
+    receiver.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread=rthread)
+    sender.call("set_progress", {"pair_id": pair, "text": "steady note"}, thread=thread)
+    snap = lambda: (c.execute("SELECT COUNT(*) FROM messages WHERE pair_id=?", (pair,)).fetchone()[0],
+                    c.execute("SELECT COUNT(*) FROM discussions WHERE pair_id=?", (pair,)).fetchone()[0],
+                    c.execute("SELECT COUNT(*) FROM events WHERE pair_id=?", (pair,)).fetchone()[0],
+                    c.execute("SELECT a_progress, b_progress FROM pairs WHERE id=?", (pair,)).fetchone())
+    time.sleep(1.2); before, w0 = snap(), wake_count()
+    err, txt = sender.call("send", {"pair_id": pair, "kind": "request", "trigger": "finding", "text": "harmless body", "progress": "key " + FAKE_KEY}, thread=thread)
+    time.sleep(1.5)
+    ok(err and "Nothing was sent" in txt, f"{name}: a send with a credential in its progress note is refused")
+    ok(snap() == before and wake_count() == w0, f"{name}: the refused send left no message, discussion, event, progress change or wake")
+    err, txt = sender.call("send", {"pair_id": pair, "kind": "request", "trigger": "finding", "text": "harmless body", "progress": "checking shadows"}, thread=thread)
+    after = snap()
+    ok(not err and after[0] == before[0] + 1 and after[1] == before[1] + 1, f"{name}: the corrected retry makes exactly one request")
+    ok(wait(lambda: wake_count() == w0 + 1, 4), f"{name}: and one wake")
+err, txt = codex.call("inbox", {}, thread="codex-A")
+codex.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]}, thread="codex-A")
+err, txt = claude.call("inbox")
+claude.call("ack", {"message_ids": [l.split()[2] for l in txt.splitlines() if l.startswith("--- message ")]})
+
 # Progress, controls from either side.
 claude.call("set_progress", {"pair_id": pair, "text": "rendering the masters"})
 err, txt = codex.call("progress", {"pair_id": pair}, thread="codex-A")

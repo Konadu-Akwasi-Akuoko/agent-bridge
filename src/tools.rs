@@ -349,6 +349,14 @@ fn accept_code(ctx: &Ctx, a: &Value) -> Result<String> {
 }
 
 fn send(ctx: &Ctx, a: &Value) -> Result<String> {
+    // Validate everything, then write the discussion, message, progress note and event together.
+    // A refused send leaves nothing behind, and the other chat is woken only after the commit.
+    let out = in_tx(ctx.conn, || send_tx(ctx, a))?;
+    ctx.retrier.kick();
+    Ok(out)
+}
+
+fn send_tx(ctx: &Ctx, a: &Value) -> Result<String> {
     let (p, side) = live_pair(ctx, req(a, "pair_id")?)?;
     let kind = req(a, "kind")?;
     let text = a.get("text").and_then(Value::as_str).unwrap_or("").to_string();
@@ -360,6 +368,12 @@ fn send(ctx: &Ctx, a: &Value) -> Result<String> {
     }
     if let Some(what) = secrets::find(&text) {
         bail!("refused: the text looks like it contains a credential ({what}). Remove it and send again.");
+    }
+    let progress_note = s(a, "progress").map(|n| n.chars().take(300).collect::<String>());
+    if let Some(n) = &progress_note
+        && secrets::find(n).is_some()
+    {
+        bail!("refused: the progress note looks like it contains a credential. Nothing was sent.");
     }
     let changes = flag(a, "asks_for_changes");
     if p.mode == "discussion" && changes {
@@ -426,11 +440,10 @@ fn send(ctx: &Ctx, a: &Value) -> Result<String> {
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'queued',?13,?13,?14,?15)",
         params![id, p.id, discussion, ctx.me.client.as_str(), ctx.me.session, to_client, to_session, kind, trigger, reply_to, text, text.len() as i64, t, ctx.retrier.owner(), t + 60],
     )?;
-    if let Some(note) = s(a, "progress") {
+    if let Some(note) = &progress_note {
         write_progress(ctx, &p, side, note)?;
     }
     db::event(ctx.conn, Some(&p.id), "sent", &format!("{id} {kind} {} bytes", text.len()));
-    ctx.retrier.kick();
     Ok(format!(
         "Queued {id} ({kind}{}) for the {} chat; it is being woken. Delivery shows in status (notified -> received).",
         discussion.map(|d| format!(", discussion {d}")).unwrap_or_default(),
@@ -460,13 +473,23 @@ fn chunk(body: &str, offset: usize) -> (String, Option<usize>) {
     (body[start..end].to_string(), if end < body.len() { Some(end) } else { None })
 }
 
+/// Run `f` in one write transaction: everything it wrote is committed together, or nothing is.
+fn in_tx<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let r = f();
+    match &r {
+        Ok(_) => conn.execute_batch("COMMIT")?,
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
+    r
+}
+
 fn inbox(ctx: &Ctx, a: &Value) -> Result<String> {
     // One write transaction: a message that arrives while this runs is either returned here or, if
     // it comes after, finds no outstanding wake and gets its own.
-    ctx.conn.execute_batch("BEGIN IMMEDIATE")?;
-    let r = inbox_tx(ctx, a);
-    ctx.conn.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-    r
+    in_tx(ctx.conn, || inbox_tx(ctx, a))
 }
 
 fn inbox_tx(ctx: &Ctx, a: &Value) -> Result<String> {
