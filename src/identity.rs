@@ -114,11 +114,15 @@ pub fn claude_host_check(host_pid: u32, session: &str, socket: Option<&str>) -> 
 /// its process serves? Some(false) when Claude's record names another conversation, or when a record
 /// that confirmed it before can't be read now. None for hosts that never wrote a usable record.
 pub fn claude_session_current(conn: &Connection, session: &str) -> Option<bool> {
-    let (host, socket, verified): (Option<i64>, Option<String>, i64) = conn
-        .query_row("SELECT host_pid, socket, host_verified FROM sessions WHERE client='claude' AND session=?1", params![session], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .ok()?;
+    let row = conn.query_row("SELECT host_pid, socket, host_verified FROM sessions WHERE client='claude' AND session=?1", params![session], |r| {
+        Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))
+    });
+    let (host, socket, verified) = match row {
+        Ok(r) => r,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return None,
+        // The database can't say: treat the chat as not confirmed.
+        Err(_) => return Some(false),
+    };
     match claude_host_check(host? as u32, session, socket.as_deref()) {
         HostCheck::Same => Some(true),
         HostCheck::Changed(_) => Some(false),
@@ -169,6 +173,24 @@ pub fn refresh_claude(me: &mut Caller) -> bool {
     false
 }
 
+/// A bridge process restarted by the same Claude process keeps what an earlier one learned: if the
+/// record confirmed this conversation under this host before, an unreadable record now still means
+/// the caller can't be told apart. A different host process starts unconfirmed.
+pub fn restore_verified(conn: &Connection, me: &mut Caller) -> Result<()> {
+    if me.verified {
+        return Ok(());
+    }
+    let row: Option<(Option<i64>, i64)> = conn
+        .query_row("SELECT host_pid, host_verified FROM sessions WHERE client='claude' AND session=?1", params![me.session], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((Some(host), 1)) = row
+        && me.host_pid.map(i64::from) == Some(host)
+    {
+        me.verified = true;
+    }
+    Ok(())
+}
+
 /// Identity of the Codex thread behind one `tools/call`, from the host's `_meta`.
 pub fn codex_caller(meta: Option<&Value>) -> Result<Caller> {
     let thread = meta
@@ -200,6 +222,8 @@ pub struct Candidate {
     pub project: String,
     pub updated: i64,
     pub reachable: bool,
+    /// The full title, for matching a search; `title` is what is shown.
+    pub search: String,
 }
 
 // ---------- Codex ----------
@@ -256,7 +280,7 @@ pub fn codex_candidates() -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for row in rows {
         let (id, cwd, title, updated) = row?;
-        out.push(Candidate { client: Client::Codex, project: project_root(&cwd), session: id, title: clean_text(&title, 120), cwd, updated, reachable: true });
+        out.push(Candidate { client: Client::Codex, project: project_root(&cwd), session: id, title: clean_text(&title, 120), search: title, cwd, updated, reachable: true });
     }
     Ok(out)
 }
@@ -265,7 +289,7 @@ pub fn codex_candidates() -> Result<Vec<Candidate>> {
 
 /// Title of a Claude Code session, from the `custom-title` / `ai-title` records of its transcript.
 /// Only title records are parsed; message text is never read into the bridge.
-pub fn claude_title(session: &str) -> Option<String> {
+fn claude_title_raw(session: &str) -> Option<String> {
     let projects = home().join(".claude/projects");
     let file = std::fs::read_dir(&projects)
         .ok()?
@@ -291,12 +315,17 @@ pub fn claude_title(session: &str) -> Option<String> {
             }
             for k in ["customTitle", "aiTitle", "title"] {
                 if let Some(t) = v.get(k).and_then(Value::as_str) {
-                    title = Some(clean_text(t, 120));
+                    title = Some(t.to_string());
                 }
             }
         }
     }
     title
+}
+
+/// The title as the bridge shows it: one line, at most 120 characters.
+pub fn claude_title(session: &str) -> Option<String> {
+    claude_title_raw(session).map(|t| clean_text(&t, 120))
 }
 
 pub fn socket_alive(path: &str) -> bool {
@@ -321,11 +350,12 @@ pub fn claude_candidates(conn: &Connection) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for row in rows {
         let (session, cwd, project, stored_title, socket, seen) = row?;
-        let title = claude_title(&session).unwrap_or_else(|| clean_text(&stored_title, 120));
+        let search = claude_title_raw(&session).unwrap_or(stored_title);
+        let title = clean_text(&search, 120);
         // A live socket belongs to the Claude process; the conversation is reachable only while
         // Claude's record still names it (not after /clear, until it is resumed).
         let reachable = socket.as_deref().is_some_and(socket_alive) && claude_session_current(conn, &session) != Some(false);
-        out.push(Candidate { client: Client::Claude, session, title, cwd, project, updated: seen, reachable });
+        out.push(Candidate { client: Client::Claude, session, title, search, cwd, project, updated: seen, reachable });
     }
     Ok(out)
 }
@@ -362,6 +392,6 @@ pub fn claude_socket(conn: &Connection, session: &str) -> Result<Option<String>>
 
 /// Case-insensitive match of every query word against the title (and folder name).
 pub fn matches(c: &Candidate, query: &str) -> bool {
-    let hay = format!("{} {}", c.title, c.cwd.rsplit('/').next().unwrap_or("")).to_lowercase();
+    let hay = format!("{} {}", c.search, c.cwd.rsplit('/').next().unwrap_or("")).to_lowercase();
     query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
 }

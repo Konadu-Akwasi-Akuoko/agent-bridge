@@ -19,7 +19,9 @@ pub fn serve(client: Client) -> Result<()> {
     // A Claude MCP process belongs to exactly one session: register it now so the Codex side can
     // find it, and wake this chat once if messages are waiting for it from before a restart.
     let mut claude_me = if client == Client::Claude {
-        let me = identity::claude_self()?;
+        let mut me = identity::claude_self()?;
+        // Before registering, which records this host for the session.
+        identity::restore_verified(&conn, &mut me)?;
         identity::register(&conn, &me)?;
         rearm_pending_for(&conn, &me.session, retrier.owner())?;
         retrier.kick();

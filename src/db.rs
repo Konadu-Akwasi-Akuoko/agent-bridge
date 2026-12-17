@@ -72,10 +72,14 @@ pub fn stop_dir() -> PathBuf {
 }
 
 pub fn open() -> Result<Connection> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let path = db_path();
+    open_at(&data_dir())
+}
+
+/// Open (creating if needed) the bridge database in `dir`.
+pub fn open_at(dir: &std::path::Path) -> Result<Connection> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.join("bridge.sqlite");
     let conn = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
     for p in [path.clone(), path.with_extension("sqlite-wal"), path.with_extension("sqlite-shm")] {
         if p.exists() {
@@ -144,24 +148,33 @@ pub fn unregister_proc(conn: &Connection) {
 }
 
 /// Running processes among `pids`, with their start time (seconds since the epoch) and command line.
-fn proc_info(pids: &[i64]) -> Vec<(i64, i64, String)> {
+/// None when `ps` can't be run or prints a line it can't parse: the caller then can't tell.
+fn proc_info(pids: &[i64]) -> Option<Vec<(i64, i64, String)>> {
     if pids.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let list = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-    let Ok(out) = std::process::Command::new("/bin/ps").args(["-o", "pid=,etime=,command=", "-p", &list]).output() else {
-        return Vec::new();
-    };
+    let out = std::process::Command::new("/bin/ps").args(["-o", "pid=,etime=,command=", "-p", &list]).output().ok()?;
     let t = now();
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|l| {
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
             let mut it = l.split_whitespace();
             let pid: i64 = it.next()?.parse().ok()?;
             let age = parse_etime(it.next()?)?;
             Some((pid, t - age, it.collect::<Vec<_>>().join(" ")))
         })
         .collect()
+}
+
+/// Whether a command line is a bridge MCP server for `client` (`--client codex` or `--client=codex`).
+fn serves_client(cmd: &str, client: &str) -> bool {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let joined = format!("--client={client}");
+    cmd.contains("agent-bridge")
+        && words.contains(&"mcp")
+        && (words.contains(&joined.as_str()) || words.windows(2).any(|w| w[0] == "--client" && w[1] == client))
 }
 
 /// `ps` elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
@@ -192,21 +205,36 @@ fn proc_is_current(conn: &Connection, pid: i64, started: i64) -> Result<bool> {
 /// - Codex: the app runs a few bridge processes for all its threads, and a thread can be served by
 ///   one that never called the bridge yet. So every running Codex bridge process that has this
 ///   database open must be up to date (`lsof`, scoped to this data folder).
+///
+/// When the processes can't be listed (`lsof` or `ps` fails, or prints something unexpected), the
+/// answer is "old": a new pair then starts in discussion, the safe side.
 pub fn endpoint_is_old(conn: &Connection, client: &str, session: &str) -> Result<bool> {
     let me = std::process::id() as i64;
-    let pids: Vec<i64> = if client == "codex" {
-        let out = std::process::Command::new("/usr/sbin/lsof").args(["-t", "--"]).arg(db_path()).output()?;
-        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
-    } else {
-        conn.query_row("SELECT pid FROM sessions WHERE client=?1 AND session=?2", params![client, session], |r| r.get::<_, Option<i64>>(0))
-            .optional()?
-            .flatten()
-            .into_iter()
-            .collect()
+    // The process the chat registered with, if any, is always checked.
+    let mut pids: Vec<i64> = conn
+        .query_row("SELECT pid FROM sessions WHERE client=?1 AND session=?2", params![client, session], |r| r.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten()
+        .into_iter()
+        .collect();
+    if client == "codex" {
+        let Ok(out) = std::process::Command::new("/usr/sbin/lsof").args(["-t", "--"]).arg(db_path()).output() else {
+            return Ok(true);
+        };
+        let listed: Option<Vec<i64>> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim().parse().ok()).collect();
+        // This process holds the database, so a working listing always includes it.
+        match listed {
+            Some(l) if l.contains(&me) => pids.extend(l),
+            _ => return Ok(true),
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    let Some(running) = proc_info(&pids.into_iter().filter(|p| *p != me).collect::<Vec<_>>()) else {
+        return Ok(true);
     };
-    for (pid, started, cmd) in proc_info(&pids.into_iter().filter(|p| *p != me).collect::<Vec<_>>()) {
-        let serves = cmd.contains("agent-bridge") && cmd.contains(" mcp") && cmd.contains(&format!("--client {client}"));
-        if serves && !proc_is_current(conn, pid, started)? {
+    for (pid, started, cmd) in running {
+        if serves_client(&cmd, client) && !proc_is_current(conn, pid, started)? {
             return Ok(true);
         }
     }
@@ -394,6 +422,16 @@ pub fn all_pairs(conn: &Connection, live_only: bool) -> Result<Vec<Pair>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_command_lines() {
+        assert!(serves_client("/Users/x/.local/bin/agent-bridge mcp --client codex", "codex"));
+        assert!(serves_client("/Users/x/.local/bin/agent-bridge mcp --client=codex", "codex"));
+        assert!(serves_client("/Volumes/My Disk/agent-bridge mcp --client claude", "claude"));
+        assert!(!serves_client("/Users/x/.local/bin/agent-bridge mcp --client claude", "codex"));
+        assert!(!serves_client("/Users/x/.local/bin/agent-bridge status", "codex"));
+        assert!(!serves_client("/usr/bin/vim agent-bridge-notes mcp --client codexx", "codex"));
+    }
 
     #[test]
     fn elapsed_times() {
