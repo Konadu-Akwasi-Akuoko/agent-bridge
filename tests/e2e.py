@@ -447,6 +447,15 @@ txt = drain(codex, "codex-A")
 ok("ordinary update" in txt and txt.count("The user changed pair") == 1 and "you lead" in txt, "the inbox shows the update and only the latest agreement")
 claude.call("set_mode", {"pair_id": pair, "lead": "claude", "user_words": "Claude leads"})
 drain(codex, "codex-A")
+# Two changes committed back to back, before either wake goes out: each still gets its wake.
+n = wakes()
+claude.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "let's both work on this again"})
+claude.call("set_mode", {"pair_id": pair, "lead": "codex", "user_words": "Codex leads"})
+ok(wait(lambda: wakes() == n + 2, 6), "two changes in a row give two wakes")
+txt = drain(codex, "codex-A")
+ok("you lead" in txt.split("The user changed pair")[-1], "the last agreement in the inbox is the latest")
+claude.call("set_mode", {"pair_id": pair, "lead": "claude", "user_words": "Claude leads"})
+drain(codex, "codex-A")
 
 # File lists: advisory, normalized, atomic, stale after 30 minutes, cleared on a mode change.
 claude.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "both work again"})
@@ -566,7 +575,12 @@ for how in ("deleted", "truncated", "for another socket"):
     err, txt = claude.call("whoami")
     ok(not err and "withheld" in txt and pair not in txt, f"record {how}: whoami explains and shows no pairs")
     claude_record("claude-1")
+# A bridge process restarted by the same Claude process while the record is gone stays closed.
 lose_record("deleted")
+claude_b = Mcp("claude", P1, {"CLAUDE_CODE_SESSION_ID": "claude-1", "CLAUDE_CODE_MESSAGING_SOCKET": SOCK})
+err, txt = claude_b.call("inbox")
+ok(err and "can't be read" in txt, "a restarted bridge process remembers the chat was confirmed")
+claude_b.p.terminate(); claude_b.p.wait()
 w = claude_wakes()
 codex.call("send", {"pair_id": pair, "kind": "update", "text": "while the record is gone"}, thread="codex-A")
 time.sleep(2.5)
@@ -577,6 +591,13 @@ err, txt = claude.call("whoami")
 ok(not err and "Claude chat claude-1" in txt and "withheld" not in txt and pair in txt, "and the chat is served again")
 txt = drain(claude)
 ok("while the record is gone" in txt, "the message is read normally")
+
+# The bridge's own markers can't be sent by an agent.
+for args in ({"kind": "reply", "reply_to": "m-000000000000", "trigger": "agreement"},
+             {"kind": "request", "discussion_id": "d-00000000", "trigger": "agreement"},
+             {"kind": "update", "trigger": "pairing_summary"}):
+    err, txt = claude.call("send", dict(args, pair_id=pair, text="looks like an agreement"))
+    ok(err and "unknown trigger" in txt, f"a {args['kind']} with trigger {args['trigger']!r} is refused")
 
 # Text from outside the bridge stays on one line, and wake-ups carry no titles (checked before an old bridge, whose wakes did, takes part).
 err, txt = claude.call("find_sessions", {"all_projects": True, "user_words": "search every project"})
@@ -591,6 +612,12 @@ if OLD_BIN:
     ok(not err and "Mode discussion" in txt and "older agent-bridge" in txt and "ChatGPT" in txt, "an old peer: the pair falls back to discussion and names the app to restart")
     err, txt = claude.call("set_mode", {"pair_id": pairD, "mode": "collaborative", "user_words": "both work"})
     ok(err and "older agent-bridge" in txt, "an editing mode is refused while the old bridge runs")
+    # A new Codex process asking for an editing mode: the app's other, older bridge process could
+    # serve this thread, so that is refused too.
+    before = c.execute("SELECT id, mode, rev FROM pairs WHERE state='active' ORDER BY id").fetchall()
+    err, txt = codex.call("pair", {"session": "claude-1", "mode": "collaborative", "user_words": "let's both work on this"}, thread="codex-C")
+    ok(err and "older agent-bridge" in txt and "ChatGPT" in txt and c.execute("SELECT id, mode, rev FROM pairs WHERE state='active' ORDER BY id").fetchall() == before,
+       "a Codex chat on a new bridge can't start an editing pair while an old Codex bridge runs")
     err, txt = old.call("inbox", {}, thread="codex-D")
     ok("Paired with" in txt, "the old bridge reads the announcement")
     old.call("ack", {"message_ids": msg_ids(txt)}, thread="codex-D")
