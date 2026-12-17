@@ -291,6 +291,21 @@ fn hold_life_lock(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Run a setup step again while SQLite reports the database busy or locked, for up to 5 s.
+fn busy_retry(mut f: impl FnMut() -> rusqlite::Result<()>) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        match f() {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => return Ok(r?),
+        }
+    }
+}
+
 /// Open (creating if needed) the bridge database in `dir`.
 pub fn open_at(dir: &Path) -> Result<Connection> {
     claim_dir(dir)?;
@@ -319,10 +334,12 @@ pub fn open_at(dir: &Path) -> Result<Connection> {
     }
     // A new database is stamped as the bridge's before anything else is written to it.
     if id == 0 {
-        conn.pragma_update(None, "application_id", APP_ID)?;
+        busy_retry(|| conn.pragma_update(None, "application_id", APP_ID))?;
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // Switching to WAL can report "locked" at once, without the busy timeout, while another process
+    // is setting up the same new database: retried for a few seconds.
+    busy_retry(|| conn.pragma_update(None, "journal_mode", "WAL"))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     for p in [path.clone(), path.with_extension("sqlite-wal"), path.with_extension("sqlite-shm")] {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
