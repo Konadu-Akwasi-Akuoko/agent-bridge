@@ -152,6 +152,9 @@ fn stop(pair: Option<String>, clear: bool) -> Result<()> {
         println!("Stop flag cleared. Stopped pairs stay ended; new pairs can be made.");
         return Ok(());
     }
+    // The data folder must be the bridge's (made now if it doesn't exist yet) before a flag goes in;
+    // this takes no database lock, so it works while the database is busy.
+    db::claim_dir(&util::data_dir())?;
     let flag = dir.join(pair.as_deref().unwrap_or("ALL"));
     // 1. The flag file blocks every delivery and release at once, even if the database is locked.
     let fresh = write_flag(&flag).context("writing the stop flag")?;
@@ -188,8 +191,14 @@ fn stop(pair: Option<String>, clear: bool) -> Result<()> {
 }
 
 fn run(cmd: &str, args: &[&str]) -> Result<(bool, String)> {
+    let (ok, out, err) = run_split(cmd, args)?;
+    Ok((ok, format!("{out}\n{err}").trim().to_string()))
+}
+
+/// Run a command; its success, standard output and error output, kept apart.
+fn run_split(cmd: &str, args: &[&str]) -> Result<(bool, String, String)> {
     let o = Command::new(cmd).args(args).output().with_context(|| format!("running {cmd}"))?;
-    Ok((o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string()))
+    Ok((o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string(), String::from_utf8_lossy(&o.stderr).trim().to_string()))
 }
 
 fn installed_bin() -> PathBuf {
@@ -240,12 +249,13 @@ fn claude_reg(bin: &str) -> Result<Reg> {
 
 /// Codex's registration, from `codex mcp get agent-bridge --json`.
 fn codex_reg(bin: &str) -> Result<Reg> {
-    let (ok, out) = run(&codex_cli(), &["mcp", "get", "agent-bridge", "--json"])?;
+    // Only standard output is JSON; warnings on standard error are kept out of it.
+    let (ok, out, err) = run_split(&codex_cli(), &["mcp", "get", "agent-bridge", "--json"])?;
     if !ok {
-        if out.contains("No MCP server") {
+        if out.contains("No MCP server") || err.contains("No MCP server") {
             return Ok(Reg::Absent);
         }
-        bail!("`codex mcp get agent-bridge` failed: {}", out.lines().next().unwrap_or(""));
+        bail!("`codex mcp get agent-bridge` failed: {}", err.lines().chain(out.lines()).next().unwrap_or(""));
     }
     let v: serde_json::Value = serde_json::from_str(&out).with_context(|| format!("`codex mcp get --json` printed something unexpected: {}", out.lines().next().unwrap_or("")))?;
     let t = &v["transport"];

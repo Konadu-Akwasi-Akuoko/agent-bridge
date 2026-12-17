@@ -61,6 +61,7 @@ if a[:2] == ["mcp", "add"]:
     open(path, "w").write(toml); sys.exit(0)
 if a[:2] == ["mcp", "get"]:
     name = a[2]
+    if os.environ.get("FAKE_WARN"): print("WARNING: proceeding, even though we could not update PATH", file=sys.stderr)
     m = re.search(r"\[mcp_servers\." + re.escape(name) + r"\]\ncommand = (.*)\nargs = (.*)\n", toml)
     if not m: print(f"Error: No MCP server named '{name}' found.", file=sys.stderr); sys.exit(1)
     assert a[3:] == ["--json"], a
@@ -168,6 +169,8 @@ ok(code == 1 and any(l.startswith("FAIL") and "registered differently" in l for 
 code, out = run("install")
 ok(code == 1 and "isn't this one" in out and claude_reg()["agent-bridge"][0] == "/opt/elsewhere/agent-bridge", "install refuses to overwrite it")
 reg["agent-bridge"] = good; json.dump(reg, open(f"{HOME}/.fake-claude.json", "w"))
+code, out = run("doctor", env={"FAKE_WARN": "1"})
+ok(any(l.startswith("PASS") and "Codex registration" in l for l in out.splitlines()), "a warning from codex on stderr doesn't break the registration check")
 code, out = run("doctor", env={"FAKE_FAIL": "claude-get"})
 ok(code == 1 and "boom: claude get failed" in out, "a failing check is a FAIL, not a missing registration")
 
@@ -195,18 +198,19 @@ holder = subprocess.Popen([BIN, "mcp", "--client", "codex"], env=ENV, cwd=T, std
 holder.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"); holder.stdin.flush()
 time.sleep(1)
 code, out = run("uninstall", "--purge")
-ok(code == 1 and "still have the database open" in out and os.path.exists(f"{DATA}/bridge.sqlite"), "purge refuses while a bridge process runs")
+ok(code == 1 and "still running" in out and os.path.exists(f"{DATA}/bridge.sqlite"), "purge refuses while a bridge process runs")
 holder.stdin.close(); holder.wait(timeout=10)
 run("install")
 
 # Purge deletes only the bridge's own files.
 open(f"{DATA}/sentinel.txt", "w").write("not the bridge's")
+open(f"{DATA}/.agent-bridge.tmp-backup", "w").write("a user's file with a marker-like name")
 os.makedirs(f"{DATA}/stop", exist_ok=True)
 open(f"{DATA}/stop/ALL", "w").write("1")
 open(f"{DATA}/stop/notes.txt", "w").write("not a flag")
 code, out = run("uninstall", "--purge")
 left = sorted(os.listdir(DATA)) if os.path.isdir(DATA) else []
-ok(code == 0 and left == [".agent-bridge", "sentinel.txt", "stop"] and os.listdir(f"{DATA}/stop") == ["notes.txt"], f"purge keeps files it doesn't own ({left})")
+ok(code == 0 and left == [".agent-bridge", ".agent-bridge.tmp-backup", "sentinel.txt", "stop"] and os.listdir(f"{DATA}/stop") == ["notes.txt"], f"purge keeps files it doesn't own ({left})")
 ok(open(f"{DATA}/sentinel.txt").read() == "not the bridge's", "the unrelated file is untouched")
 ok(others_intact(), "purge leaves unrelated registrations alone")
 code, out = run("uninstall", "--purge")
@@ -224,7 +228,7 @@ open(f"{DATA}/.agent-bridge", "w").write("This folder belongs to agent-bridge. `
 code, out = run("doctor")
 ok("isn't agent-bridge's" not in out, "a marker written by v0.4.0 is still accepted")
 
-os.remove(f"{DATA}/sentinel.txt"); os.remove(f"{DATA}/stop/notes.txt")
+os.remove(f"{DATA}/sentinel.txt"); os.remove(f"{DATA}/stop/notes.txt"); os.remove(f"{DATA}/.agent-bridge.tmp-backup")
 run("install"); run("uninstall", "--purge")
 ok(not os.path.exists(DATA), "purge removes the data folder when nothing else is in it")
 
@@ -264,6 +268,30 @@ code, out = run("uninstall", "--purge", env={"AGENT_BRIDGE_HOME": MIXED})
 ok(code == 1 and "not a bridge database" in out and snapshot(MIXED) == before, "purge refuses a marker beside a foreign database")
 code, out = run("doctor", env={"AGENT_BRIDGE_HOME": MIXED})
 ok(code == 1 and snapshot(MIXED) == before, "and doctor doesn't touch that database")
+
+# A marker beside an empty-schema database of another application: nothing is changed.
+EMPTYFOREIGN = f"{T}/empty-foreign"; os.makedirs(EMPTYFOREIGN); open(f"{EMPTYFOREIGN}/.agent-bridge", "w").write("agent-bridge-data 1\n")
+f = sqlite3.connect(f"{EMPTYFOREIGN}/bridge.sqlite"); f.execute("PRAGMA application_id=7"); f.commit(); f.close()
+raw = open(f"{EMPTYFOREIGN}/bridge.sqlite", "rb").read(); before = snapshot(EMPTYFOREIGN)
+code, out = run("doctor", env={"AGENT_BRIDGE_HOME": EMPTYFOREIGN})
+ok(code == 1 and "not an agent-bridge database" in out and snapshot(EMPTYFOREIGN) == before and open(f"{EMPTYFOREIGN}/bridge.sqlite", "rb").read() == raw,
+   "an empty-schema database of another application is refused untouched")
+
+# An emergency stop before the bridge ever ran makes the folder the bridge's, and it works after.
+FIRST = f"{T}/first-stop"
+code, out = run("stop", env={"AGENT_BRIDGE_HOME": FIRST})
+ok(os.path.exists(f"{FIRST}/stop/ALL") and os.path.exists(f"{FIRST}/.agent-bridge"), "stop before first use writes its flag in a marked folder")
+code, out = run("doctor", env={"AGENT_BRIDGE_HOME": FIRST})
+ok("isn't agent-bridge's" not in out and "data folder" in out and not any(l.startswith("FAIL") and "data folder" in l for l in out.splitlines()), "and the bridge still opens that folder")
+code, out = run("stop", "--clear", env={"AGENT_BRIDGE_HOME": FIRST})
+ok(code == 0 and not os.path.exists(f"{FIRST}/stop/ALL"), "and stop --clear lifts it")
+
+# Processes starting at once all get the same folder.
+RACE = f"{T}/race"
+procs = [subprocess.Popen([BIN, "status"], env=dict(ENV, AGENT_BRIDGE_HOME=RACE), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(8)]
+outs = [p.communicate(timeout=30) for p in procs]
+ok(all(p.returncode == 0 for p in procs), "eight processes starting at once on a new folder all succeed" + ("" if all(p.returncode == 0 for p in procs) else f" ({[o[0][:120] for o in outs]})"))
+ok(sorted(n for n in os.listdir(RACE) if n.startswith(".agent-bridge")) == [".agent-bridge"], "and leave one marker, no temporary files")
 
 # The data folder given as a link is refused.
 os.makedirs(f"{T}/real-data"); os.symlink(f"{T}/real-data", f"{T}/data-link")

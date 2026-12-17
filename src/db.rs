@@ -118,19 +118,17 @@ pub fn marker_valid(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Write the marker in one step: written in full under a temporary name, then linked into place, so
-/// another process never reads half of it. A marker that appeared meanwhile is checked instead.
+/// Write the marker in one step: written in full under a temporary name of its own (created
+/// exclusively, so no other file is ever overwritten or removed), then linked into place.
 fn write_marker(dir: &Path) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = dir.join(format!("{MARKER}.tmp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = dir.join(format!("{MARKER}.tmp-{}-{nanos:x}", std::process::id()));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("write {}", tmp.display()))?;
-    f.write_all(MARKER_TEXT.as_bytes())?;
-    f.sync_all()?;
-    let linked = std::fs::hard_link(&tmp, dir.join(MARKER));
-    let _ = std::fs::remove_file(&tmp);
-    match linked {
+    let written = f.write_all(MARKER_TEXT.as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::hard_link(&tmp, dir.join(MARKER)));
+    let _ = std::fs::remove_file(&tmp); // the file this call created, and only it
+    match written {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker_valid(dir)? => Ok(()),
         Err(e) => Err(e).with_context(|| format!("write {}", dir.join(MARKER).display())),
@@ -158,19 +156,65 @@ pub fn is_bridge_conn(conn: &Connection) -> bool {
         && has("sessions", &["client", "session", "socket"])
 }
 
-/// Whether a file is a bridge database. The file itself is never a followed link. (Its folder's
-/// path is resolved first, because SQLite's no-follow mode refuses a link anywhere in the path,
-/// such as /var -> /private/var.)
+/// Whether a file is a bridge database, read without changing anything: the file must be a plain
+/// file (never a followed link), and it is opened immutable, which creates no journal or WAL files.
+/// Only when that finds nothing and the database's WAL files already exist is it read through them,
+/// which then creates nothing either. (The folder's path is resolved first, because SQLite's
+/// no-follow mode refuses a link anywhere in the path, such as /var -> /private/var.)
 pub fn is_bridge_db(path: &Path) -> bool {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return false };
     let Ok(real) = std::fs::canonicalize(parent).map(|p| p.join(name)) else { return false };
-    std::fs::symlink_metadata(&real).is_ok_and(|m| m.file_type().is_file())
-        && Connection::open_with_flags(&real, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW).is_ok_and(|c| is_bridge_conn(&c))
+    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+    if !plain(&real) {
+        return false;
+    }
+    let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_URI;
+    let uri = |extra: &str| {
+        let mut u = String::from("file:");
+        for b in real.as_os_str().as_encoded_bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => u.push(*b as char),
+                _ => u.push_str(&format!("%{b:02X}")),
+            }
+        }
+        u + extra
+    };
+    if Connection::open_with_flags(uri("?immutable=1"), ro).is_ok_and(|c| is_bridge_conn(&c)) {
+        return true;
+    }
+    let side = |ext: &str| real.with_file_name(format!("{}-{ext}", name.to_string_lossy()));
+    plain(&side("wal")) && plain(&side("shm")) && Connection::open_with_flags(uri("?mode=ro"), ro).is_ok_and(|c| is_bridge_conn(&c))
+}
+
+/// A lock on an open folder (flock), held until it is dropped.
+struct DirLock {
+    _fd: std::os::fd::OwnedFd,
+}
+
+impl DirLock {
+    fn exclusive(dir: &Path) -> Result<DirLock> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+        // SAFETY: valid C string; the result is checked before use.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("open {}", dir.display()));
+        }
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        // SAFETY: an open descriptor. Waits for another process that is setting up the folder.
+        if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("lock {}", dir.display()));
+        }
+        Ok(DirLock { _fd: fd })
+    }
 }
 
 /// Make sure `dir` is the bridge's before anything in it changes: a folder it creates, an empty
 /// folder, or one holding a bridge database from before markers. Anything else is refused untouched.
-fn claim_dir(dir: &Path) -> Result<()> {
+/// Processes that start at once take turns on a lock on the folder, so none sees another's
+/// half-made marker.
+pub fn claim_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -178,8 +222,8 @@ fn claim_dir(dir: &Path) -> Result<()> {
                 std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
             }
             match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-                Ok(()) => write_marker(dir),
-                // Another bridge process made it a moment ago: check it like any existing folder.
+                // Made now, or by another bridge process a moment ago: either way, check it as it is.
+                Ok(()) => claim_dir(dir),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => claim_dir(dir),
                 Err(e) => Err(e).with_context(|| format!("create {}", dir.display())),
             }
@@ -191,6 +235,10 @@ fn claim_dir(dir: &Path) -> Result<()> {
         Ok(_) => {
             if marker_valid(dir)? {
                 return Ok(());
+            }
+            let _lock = DirLock::exclusive(dir)?;
+            if marker_valid(dir)? {
+                return Ok(()); // another process finished it while this one waited
             }
             let empty = std::fs::read_dir(dir)?.next().is_none();
             if empty || is_bridge_db(&dir.join("bridge.sqlite")) {
@@ -205,34 +253,84 @@ fn claim_dir(dir: &Path) -> Result<()> {
     }
 }
 
+/// Lock file every bridge process holds shared for its whole life, so purge (which takes it
+/// exclusively) never runs beside one.
+pub const LIFE_LOCK: &str = "bridge.lock";
+
+/// Take the shared lifetime lock in `dir` for the rest of this process (kept in a static). Waits up
+/// to 5 s while a purge holds it.
+fn hold_life_lock(dir: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    static HELD: std::sync::Mutex<Vec<(PathBuf, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
+    let mut held = HELD.lock().unwrap();
+    if held.iter().any(|(d, _)| d == dir) {
+        return Ok(());
+    }
+    let path = dir.join(LIFE_LOCK);
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .with_context(|| format!("open {} (it must be a plain file, not a link)", path.display()))?;
+    let start = std::time::Instant::now();
+    // SAFETY: an open descriptor.
+    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        if start.elapsed() > Duration::from_secs(5) {
+            bail!("agent-bridge uninstall --purge is deleting {} right now; start the chat again afterwards", dir.display());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A purge that finished while this waited may have removed the folder's files: check again.
+    if !marker_valid(dir)? {
+        bail!("{} was purged while this process started; start the chat again", dir.display());
+    }
+    held.push((dir.to_path_buf(), f));
+    Ok(())
+}
+
 /// Open (creating if needed) the bridge database in `dir`.
 pub fn open_at(dir: &Path) -> Result<Connection> {
     claim_dir(dir)?;
     // SQLite's no-follow mode refuses a link anywhere in the path, so the folder is resolved first;
     // a link in place of the database file itself is then refused.
     let path = std::fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))?.join("bridge.sqlite");
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+    // An existing database is identified before it is opened for writing: nothing about a database
+    // that isn't the bridge's is changed. An existing empty file is a database never written to.
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        Ok(m) if !m.file_type().is_file() => bail!("{} must be a plain file, not a link or folder; nothing was changed", path.display()),
+        Ok(m) if m.len() == 0 => {}
+        Ok(_) if is_bridge_db(&path) => {}
+        Ok(_) => bail!("{} is not an agent-bridge database; nothing was changed", path.display()),
+    }
+    hold_life_lock(dir)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(&path, flags).with_context(|| format!("open {} (it must be a plain file, not a link)", path.display()))?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    // A database that already has tables must be the bridge's before anything about it changes.
+    // Checked again on the open connection, in case the file changed since.
     let tables: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))?;
-    if tables > 0 && !is_bridge_conn(&conn) {
+    let id: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    if (tables > 0 || id != 0) && !is_bridge_conn(&conn) {
         bail!("{} is not an agent-bridge database; nothing was changed", path.display());
+    }
+    // A new database is stamped as the bridge's before anything else is written to it.
+    if id == 0 {
+        conn.pragma_update(None, "application_id", APP_ID)?;
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    for p in [path.clone(), path.with_extension("sqlite-wal"), path.with_extension("sqlite-shm")] {
+    for p in [path.clone(), path.with_extension("sqlite-wal"), path.with_extension("sqlite-shm"), dir.join(LIFE_LOCK)] {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
             let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
         }
     }
     migrate(&conn)?;
-    match conn.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? {
-        APP_ID => {}
-        0 => conn.pragma_update(None, "application_id", APP_ID)?,
-        other => bail!("{} belongs to another application (id {other:#x})", path.display()),
-    }
     Ok(conn)
 }
 
