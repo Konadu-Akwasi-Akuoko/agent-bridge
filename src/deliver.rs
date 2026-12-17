@@ -1,0 +1,218 @@
+//! Waking the other chat with an opaque notice, and bounded retries while a message is unread.
+//!
+//! A notice never carries content: the recipient has to call `inbox`, which re-checks the pair,
+//! the recipient's verified identity and the deadline before releasing anything.
+use crate::db::{self, stop_flag, sweep};
+use crate::identity::claude_socket;
+use crate::util::now;
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Seconds to wait after notice attempt N (1-based) before the next one. After the last attempt the
+/// message is marked `undelivered` if it is still unread.
+pub const BACKOFF: [i64; 5] = [5, 30, 120, 600, 600];
+
+/// Delay after attempt `i` (0-based). AGENT_BRIDGE_FAST_RETRY=1 makes every step 1 s (tests only).
+fn backoff(i: usize) -> i64 {
+    if std::env::var_os("AGENT_BRIDGE_FAST_RETRY").is_some() { 1 } else { BACKOFF[i] }
+}
+
+pub fn notice_text(from_label: &str, from_title: &str, pair_id: &str) -> String {
+    let who = if from_title.is_empty() { from_label.to_string() } else { format!("{from_label} (\"{from_title}\")") };
+    format!(
+        "[agent-bridge] New message from {who} in pair {pair_id}. Call the agent-bridge `inbox` tool to read it. \
+         (This notice carries no content; the bridge checks the pairing before releasing the message.)"
+    )
+}
+
+pub fn codex_bin() -> String {
+    if let Ok(p) = std::env::var("AGENT_BRIDGE_CODEX_BIN") {
+        return p;
+    }
+    // The ChatGPT app's own codex matches the app's queue; Homebrew's may lag behind it.
+    let app = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
+    if Path::new(app).exists() { app.to_string() } else { "codex".to_string() }
+}
+
+fn notify_claude(socket: &str, text: &str) -> Result<()> {
+    let mut s = UnixStream::connect(socket).map_err(|e| anyhow!("Claude session not reachable ({e}); is that chat open?"))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let line = serde_json::json!({"type": "user", "message": {"role": "user", "content": text}}).to_string() + "\n";
+    s.write_all(line.as_bytes())?;
+    s.flush()?;
+    Ok(())
+}
+
+fn notify_codex(thread: &str, text: &str) -> Result<()> {
+    let out = Command::new(codex_bin()).args(["queue", "--thread", thread, "--message", text]).output()?;
+    if !out.status.success() {
+        bail!("codex queue failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Send one notice for a message. Checks stop, pause and expiry first.
+pub fn notify(conn: &Connection, msg_id: &str) -> Result<()> {
+    sweep(conn)?;
+    let row: Option<(String, String, String, String, String)> = conn
+        .query_row(
+            "SELECT m.pair_id, m.to_client, m.to_session, m.from_client, m.state FROM messages m WHERE m.id=?1",
+            params![msg_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((pair_id, to_client, to_session, from_client, state)) = row else { bail!("message gone") };
+    if !matches!(state.as_str(), "queued" | "notified") {
+        bail!("message is {state}");
+    }
+    let pair = db::get_pair(conn, &pair_id)?.ok_or_else(|| anyhow!("pair gone"))?;
+    if pair.state != "active" || stop_flag(&pair_id) || pair.deadline <= now() {
+        bail!("pair is {}", if stop_flag(&pair_id) { "stopped" } else { &pair.state });
+    }
+    let (from_label, from_title) = {
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM sessions WHERE client=?1 AND session=(SELECT from_session FROM messages WHERE id=?2)",
+                params![from_client, msg_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        (if from_client == "claude" { "Claude" } else { "Codex" }, title)
+    };
+    let text = notice_text(from_label, &from_title, &pair_id);
+    if to_client == "claude" {
+        let sock = claude_socket(conn, &to_session)?.ok_or_else(|| anyhow!("no inbox socket known for that Claude chat"))?;
+        notify_claude(&sock, &text)?;
+    } else {
+        notify_codex(&to_session, &text)?;
+    }
+    Ok(())
+}
+
+/// Background retrier owned by one bridge process. It sleeps on a condition variable and only wakes
+/// for a scheduled attempt or a new message: no polling while nothing is pending.
+#[derive(Clone)]
+pub struct Retrier {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+    owner: String,
+}
+
+impl Retrier {
+    pub fn start() -> Retrier {
+        let r = Retrier { inner: Arc::new((Mutex::new(false), Condvar::new())), owner: format!("pid{}", std::process::id()) };
+        let me = r.clone();
+        std::thread::spawn(move || me.run());
+        r
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn kick(&self) {
+        let (m, cv) = &*self.inner;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    fn run(&self) {
+        let conn = match db::open() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("agent-bridge retrier: {e:#}");
+                return;
+            }
+        };
+        loop {
+            let wait = self.pass(&conn).unwrap_or_else(|e| {
+                eprintln!("agent-bridge retrier: {e:#}");
+                Some(30)
+            });
+            let (m, cv) = &*self.inner;
+            let mut kicked = m.lock().unwrap();
+            if !*kicked {
+                kicked = match wait {
+                    Some(s) => cv.wait_timeout(kicked, Duration::from_secs(s.max(1) as u64)).unwrap().0,
+                    None => cv.wait(kicked).unwrap(),
+                };
+            }
+            *kicked = false;
+        }
+    }
+
+    /// One pass: attempt every due message this process owns (or whose owner died, i.e. its lease
+    /// ran out). Returns seconds until the next due attempt, or None when nothing is pending.
+    fn pass(&self, conn: &Connection) -> Result<Option<i64>> {
+        sweep(conn)?;
+        let t = now();
+        let due: Vec<(String, i64)> = {
+            let mut st = conn.prepare(
+                "SELECT id, attempts FROM messages WHERE state IN ('queued','notified') AND next_attempt_at<=?1
+                 AND (lease_owner=?2 OR lease_until IS NULL OR lease_until<?1)",
+            )?;
+            st.query_map(params![t, self.owner], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        for (id, attempts) in due {
+            // Claim: only one process works on a message at a time.
+            let claimed = conn.execute(
+                "UPDATE messages SET lease_owner=?2, lease_until=?3 WHERE id=?1 AND (lease_owner=?2 OR lease_until IS NULL OR lease_until<?4)",
+                params![id, self.owner, t + 60, t],
+            )?;
+            if claimed == 0 {
+                continue;
+            }
+            let pair_state: Option<String> = conn
+                .query_row("SELECT p.state FROM pairs p JOIN messages m ON m.pair_id=p.id WHERE m.id=?1", params![id], |r| r.get(0))
+                .optional()?;
+            if pair_state.as_deref() == Some("paused") {
+                // Paused: keep it queued, stop retrying; `resume` re-arms it.
+                conn.execute("UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1", params![id])?;
+                continue;
+            }
+            if attempts as usize >= BACKOFF.len() {
+                conn.execute(
+                    "UPDATE messages SET state='undelivered', next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1 AND state IN ('queued','notified')",
+                    params![id],
+                )?;
+                db::event(conn, None, "undelivered", &id);
+                continue;
+            }
+            let result = notify(conn, &id);
+            let next = t + backoff(attempts as usize);
+            match result {
+                Ok(()) => {
+                    conn.execute(
+                        "UPDATE messages SET state=CASE WHEN state='queued' THEN 'notified' ELSE state END, attempts=attempts+1,
+                         notified_at=COALESCE(notified_at,?2), next_attempt_at=?3, lease_until=?4 WHERE id=?1",
+                        params![id, t, next, next + 60],
+                    )?;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.starts_with("pair is") || msg.starts_with("message") {
+                        conn.execute("UPDATE messages SET next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL WHERE id=?1", params![id])?;
+                    } else {
+                        conn.execute(
+                            "UPDATE messages SET attempts=attempts+1, next_attempt_at=?2, lease_until=?3 WHERE id=?1",
+                            params![id, next, next + 60],
+                        )?;
+                        db::event(conn, None, "notice_failed", &format!("{id}: {msg}"));
+                    }
+                }
+            }
+        }
+        let next: Option<i64> = conn.query_row(
+            "SELECT MIN(next_attempt_at) FROM messages WHERE state IN ('queued','notified') AND next_attempt_at IS NOT NULL AND lease_owner=?1",
+            params![self.owner],
+            |r| r.get(0),
+        )?;
+        Ok(next.map(|n| (n - now()).max(1)))
+    }
+}
