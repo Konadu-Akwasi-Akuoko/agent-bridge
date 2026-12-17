@@ -52,7 +52,7 @@ cargo build --release --locked
 
 Running it again changes nothing. If one registration fails, install stops and says why; run it again once the cause is fixed. If either app already has a server named agent-bridge that points somewhere else, install leaves it alone and tells you how to remove it.
 
-The data folder is `~/Library/Application Support/agent-bridge` (or `AGENT_BRIDGE_HOME`). The bridge uses a folder only if it made it, it is empty, or it already holds a bridge database; any other folder is refused untouched, and so is a folder, marker or database that is a symbolic link.
+The data folder is `~/Library/Application Support/agent-bridge` (or `AGENT_BRIDGE_HOME`). The bridge uses a folder only if it made it, it is empty, or it already holds a bridge database; any other folder is refused untouched, and so is a folder, marker or database that is a symbolic link. A database is identified (by its SQLite application id, or the bridge's own tables) before it is opened for writing, without creating any file. `agent-bridge stop` claims the folder the same way, so it also works before the bridge has ever run.
 
 Check the setup with `agent-bridge doctor`. Each line is:
 - **PASS**: checked and working;
@@ -117,7 +117,7 @@ To stop only one pair, run `agent-bridge stop <pair-id>` (ids look like `p-1a2b3
 
 Remove the bridge with `agent-bridge uninstall`. If any step can't be done, it carries on with the rest, then lists what is left and exits with status 1.
 
-Add `--purge` to also delete its data: the database and its journal files, and stop flags. Purge needs a valid `.agent-bridge` marker and, if there is a database, one that is the bridge's; otherwise nothing is deleted. It refuses while a chat's bridge process still has the database open. It never follows a symbolic link, and works through the folder it opened, so swapping a folder for a link meanwhile can't send a deletion elsewhere. Other files stay; while any are left, so do the marker and the folder.
+Add `--purge` to also delete its data: the database and its journal files, and stop flags. Purge needs a valid `.agent-bridge` marker and, if there is a database, one that is the bridge's; otherwise nothing is deleted. Every bridge process holds `bridge.lock` shared for as long as it runs; purge takes it exclusively, so it refuses while a chat's bridge process is running (older versions are found with `lsof`), and no new one can start until it is done. It never follows a symbolic link, and works through the folder it opened, so swapping a folder for a link meanwhile can't send a deletion elsewhere. Other files stay; while any are left, so do the marker and the folder.
 
 ## How it works
 
@@ -155,7 +155,7 @@ There is no background service. Each Claude Code chat starts one bridge process 
 - **CPU:** `ps -o time=` read before and after 30 idle seconds. It counts hundredths of a second and counted none, so each process used less than 0.01 s in 30 s (about 0.033 %).
 - **Memory:** `ps -o rss=` at the end of each window.
 - **Delivery:** timed from just before `send` in the Claude chat, over 20 messages: the Codex wake for that chat's thread was handed off after 18.7 ms (median, including the start of the fake `codex`), and that chat's `inbox` showed the message after 21.4 ms.
-- **Many pairs:** 100 pair/disconnect cycles, alternating which app pairs and which disconnects, with one message each way per pair. The Claude process went from 4.0 MB to 4.9 MB after 50 and 5.0 MB after 100; the Codex process from 5.1 MB to 5.2 MB. Memory rose by about 1 MB at first, then levelled off.
+- **Many pairs:** 100 pair/disconnect cycles, alternating which app pairs and which disconnects, with one message each way per pair. The Claude process went from 4.0 MB to 4.9 MB after 50 and 5.0 MB after 100; the Codex process from 5.1 MB to 5.2 MB. Memory rose by about 1 MB at first, then levelled off. Sampled every 0.1 s, the peaks were 5.0 MB (Claude) and 5.2 MB (Codex).
 
 ## Limits
 
