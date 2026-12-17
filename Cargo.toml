@@ -2,6 +2,12 @@
 name = "agent-bridge"
 version = "0.1.0"
 edition = "2024"
+description = "Pair a Claude Code chat with a Codex chat on macOS so they can message each other"
+license = "MIT"
+repository = "https://github.com/Konadu-Akwasi-Akuoko/agent-bridge"
+readme = "README.md"
+keywords = ["mcp", "claude-code", "codex", "agents", "macos"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0.105"
