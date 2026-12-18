@@ -5,6 +5,13 @@
 
 Connects one chosen **Claude Code** chat (Claude Desktop's Code tab, or the CLI) with one chosen **Codex** chat (the ChatGPT app) on this Mac, so they can message each other with no copy-paste. A message starts a new turn in the other chat even when it is idle.
 
+It works the same in both directions. Either chat can:
+- find the other and pair with it, or hand out a pairing code;
+- send to the other, wake it, and be woken by it;
+- lead or review, and carry out your mode changes, pause, extend or disconnect.
+
+Wherever this README names one app first ("Claude leads, Codex reviews"), the other way round works too.
+
 One Rust binary, one install per Mac user, used from every project. Nothing runs in the background: each app starts the bridge as an MCP server, and all copies share one private SQLite file.
 
 ## Requirements
@@ -21,7 +28,7 @@ One Rust binary, one install per Mac user, used from every project. Nothing runs
 Each release has one universal binary in a `.tar.gz`, with its SHA-256 checksum. The commands below run in a new empty folder, and each one runs only if the one before it worked, so nothing is extracted or run unless the download completed and the checksum matched:
 
 ```bash
-VER=0.5.0
+VER=0.5.1
 NAME="agent-bridge-$VER-macos-universal"
 URL="https://github.com/Konadu-Akwasi-Akuoko/agent-bridge/releases/download/v$VER"
 cd "$(mktemp -d)" \
@@ -84,10 +91,11 @@ New pairs start in **collaborative** mode, with no question asked. Switch from e
 | (nothing: the default) | collaborative | Both agents. Each says which files it is taking first. |
 | "let's both work on this again" | collaborative | Same as above. |
 | "Claude leads, Codex reviews" | lead_reviewer | Claude edits. Codex reviews, and edits only when both agree. |
+| "Codex leads, Claude reviews" | lead_reviewer | Codex edits. Claude reviews, and edits only when both agree. |
 | "swap roles" | lead_reviewer | The other agent leads. |
 | "let's just discuss" | discussion | Each agent works only on its own task. They exchange findings, never change requests. |
 
-To start in another mode, say so when you pair ("pair with Codex's grading chat, Codex leads"). A mode change keeps the pair, its messages and its deadline.
+To start in another mode, say so when you pair, from either chat: "pair with Codex's grading chat, Codex leads" in Claude, or "pair with Claude's grading chat, Claude leads" in Codex. A mode change keeps the pair, its messages and its deadline.
 
 Roles are agreements, not locks. Nothing stops an agent from editing a file. What the bridge does:
 - Every inbox, `read`, `status` and `whoami` shows each pair's current mode, roles and revision.
@@ -148,14 +156,16 @@ There is no background service. Each Claude Code chat starts one bridge process 
 
 | Setup | Bridge processes | CPU, busiest process | Memory, largest | Memory, all |
 |---|---:|---:|---:|---:|
-| 0 pairs, 1 Claude chat | 2 | 0.000 % | 4.4 MB | 8.4 MB |
-| 1 pair | 2 | 0.000 % | 4.5 MB | 8.9 MB |
-| 3 pairs + 1 unpaired chat | 5 | 0.000 % | 4.5 MB | 21.9 MB |
+| 0 pairs, 1 Claude chat | 2 | 0.000 % | 4.2 MB | 8.1 MB |
+| 1 pair | 2 | 0.000 % | 4.4 MB | 8.6 MB |
+| 3 pairs + 1 unpaired chat | 5 | 0.000 % | 4.4 MB | 21.3 MB |
 
 - **CPU:** `ps -o time=` read before and after 30 idle seconds. It counts hundredths of a second and counted none, so each process used less than 0.01 s in 30 s (about 0.033 %).
 - **Memory:** `ps -o rss=` at the end of each window.
-- **Delivery:** timed from just before `send` in the Claude chat, over 20 messages: the Codex wake for that chat's thread was handed off after 18.7 ms (median, including the start of the fake `codex`), and that chat's `inbox` showed the message after 21.4 ms.
-- **Many pairs:** 100 pair/disconnect cycles, alternating which app pairs and which disconnects, with one message each way per pair. The Claude process went from 4.0 MB to 4.9 MB after 50 and 5.0 MB after 100; the Codex process from 5.1 MB to 5.2 MB. Memory rose by about 1 MB at first, then levelled off. Sampled every 0.1 s, the peaks were 5.0 MB (Claude) and 5.2 MB (Codex).
+- **Delivery, both ways** (median of 20 messages, timed from just before `send`):
+  - Claude to Codex: the wake for the Codex thread was handed off after 18.9 ms (including the start of the fake `codex`), and that chat's `inbox` showed the message after 21.2 ms.
+  - Codex to Claude: the Claude chat's inbox socket got the wake after 1.7 ms, and its `inbox` showed the message after 4.9 ms. This way is faster because no `codex` process starts.
+- **Many pairs:** 100 pair/disconnect cycles, alternating which app pairs and which disconnects, with one message each way per pair. The Claude process went from 4.0 MB to 4.9 MB after 50 and 5.1 MB after 100; the Codex process from 5.0 MB to 5.2 MB. Memory rose by about 1 MB at first, then levelled off. Sampled every 0.1 s, the peaks were 5.1 MB (Claude) and 5.2 MB (Codex).
 
 ## Limits
 
