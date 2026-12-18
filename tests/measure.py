@@ -35,6 +35,7 @@ db.executemany("INSERT INTO threads VALUES (?,?,?,?,?,?,?)", [(f"codex-{i}", P1,
 db.commit(); db.close()
 
 srv = socket.socket(socket.AF_UNIX); srv.bind(SOCK); srv.listen(16)
+claude_wakes = []  # when each wake reached the fake Claude inbox
 def serve():
     while True:
         try:
@@ -44,6 +45,7 @@ def serve():
         while c.recv(65536):
             pass
         c.close()
+        claude_wakes.append(time.perf_counter())
 threading.Thread(target=serve, daemon=True).start()
 
 ENV = dict(os.environ, HOME=HOME, CODEX_HOME=CODEX, AGENT_BRIDGE_HOME=DATA, AGENT_BRIDGE_CODEX_BIN=FAKE)
@@ -140,6 +142,30 @@ for k in range(20):
     arrive.append(time.perf_counter() - t0)
     drain("codex-1")
 
+# The other way: send in Codex -> the Claude chat's inbox socket gets the wake -> its inbox shows it.
+def drain_claude(m):
+    txt = m.call("inbox", {})
+    ids = sorted(set(w for w in txt.replace("(", " ").replace(")", " ").split() if w.startswith("m-") and len(w) == 14))
+    if ids:
+        m.call("ack", {"message_ids": ids})
+drain_claude(chats[0])
+cwake, carrive = [], []
+for k in range(20):
+    text = f"reverse probe {k}"
+    before = len(claude_wakes)
+    t0 = time.perf_counter()
+    codex.call("send", {"pair_id": pairs[0], "kind": "update", "text": text}, thread="codex-1")
+    while len(claude_wakes) == before:
+        if time.perf_counter() - t0 > 5:
+            raise RuntimeError("no Claude wake within 5 s")
+        time.sleep(0.001)
+    cwake.append(claude_wakes[before] - t0)
+    while text not in chats[0].call("inbox", {}):
+        if time.perf_counter() - t0 > 5:
+            raise RuntimeError("reverse probe never arrived in the Claude inbox")
+    carrive.append(time.perf_counter() - t0)
+    drain_claude(chats[0])
+
 # 50 pair/disconnect cycles between a fresh Claude chat and one Codex thread. Odd cycles are paired
 # from Codex and disconnected from Claude, even ones the other way, and each pair carries one
 # message each way, so both processes do the work.
@@ -182,8 +208,10 @@ print(f"Idle window {IDLE} s per row. CPU from `ps -o time=` before and after; m
 print("| Setup | Bridge processes | CPU, busiest process | CPU, all | Memory, largest | Memory, all |")
 print("|---|---:|---:|---:|---:|---:|")
 print("\n".join(rows))
-print(f"\nOver 20 messages, timed from just before `send`: wake (codex queue for the chat's thread, fake codex included) median {ms(statistics.median(wake))}, max {ms(max(wake))}; "
+print(f"\nClaude to Codex, over 20 messages, timed from just before `send`: wake (codex queue for the chat's thread, fake codex included) median {ms(statistics.median(wake))}, max {ms(max(wake))}; "
       f"arrival (the chat's inbox shows the message) median {ms(statistics.median(arrive))}, max {ms(max(arrive))}.")
+print(f"Codex to Claude, the same way: wake (the chat's inbox socket received it) median {ms(statistics.median(cwake))}, max {ms(max(cwake))}; "
+      f"arrival median {ms(statistics.median(carrive))}, max {ms(max(carrive))}.")
 print(f"Codex `inbox` call that returned the message: median {ms(statistics.median(read))}, max {ms(max(read))}.")
 mb = lambda s, p: f"{s[p][0] / 1024:.1f}"
 print(f"\nTwo rounds of 50 pair/disconnect cycles (alternating sides, one message each way) in {took:.1f} s. Memory (start -> after 50 -> after 100, peak):")
