@@ -441,10 +441,15 @@ claude.call("send", {"pair_id": pair, "kind": "update", "text": "ordinary update
 ok(wait(lambda: wakes() == n + 1, 4), "an ordinary update wakes Codex")
 claude.call("set_mode", {"pair_id": pair, "mode": "collaborative", "user_words": "let's both work on this again"})
 ok(wait(lambda: wakes() == n + 2, 4), "a mode change wakes again although the update is unread")
+# The fake codex logs the wake before the bridge records it as sent; a notice is replaced only once
+# it is recorded, so wait for that before the next change.
+ok(wait(lambda: c.execute("SELECT COUNT(*) FROM messages WHERE pair_id=? AND trigger='agreement' AND state='queued'", (pair,)).fetchone()[0] == 0, 4),
+   "the first change's notice is recorded as sent")
 claude.call("set_mode", {"pair_id": pair, "lead": "codex", "user_words": "Codex leads"})
 ok(wait(lambda: wakes() == n + 3, 4), "a second change right after wakes once more")
 txt = drain(codex, "codex-A")
-ok("ordinary update" in txt and txt.count("The user changed pair") == 1 and "you lead" in txt, "the inbox shows the update and only the latest agreement")
+good = "ordinary update" in txt and txt.count("The user changed pair") == 1 and "you lead" in txt
+ok(good, "the inbox shows the update and only the latest agreement" + ("" if good else f": {txt[:400]!r}"))
 claude.call("set_mode", {"pair_id": pair, "lead": "claude", "user_words": "Claude leads"})
 drain(codex, "codex-A")
 # Two changes committed back to back, before either wake goes out: each still gets its wake.
